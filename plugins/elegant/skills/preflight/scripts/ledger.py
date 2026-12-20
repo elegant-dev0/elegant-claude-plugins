@@ -29,7 +29,7 @@ LEDGER = os.environ.get('PREFLIGHT_LEDGER') or os.path.expanduser('~/.claude/pre
 STATUS = {'addressed': 'fixed', 'fixed': 'fixed', 'dismissed': 'declined', 'declined': 'declined',
           'open': 'open', 'obsolete': 'obsolete'}
 NEAR = 10  # lines: another reviewer's thread this close to one of our sites counts as the same spot
-FINDERS = ('General', 'Contracts', 'Security', 'Performance', 'Design', 'Standards', 'Claims')
+FINDERS = ('General', 'Hunks', 'Contracts', 'Security', 'Performance', 'Design', 'Standards', 'Claims')
 # Runs before scope.py printed skillVersion wrote the plugin's version instead. Plugin release -> skill VERSION.
 PLUGIN_VERSIONS = {'1.0.0': '9', '1.0.1': '9', '1.0.2': '9', '1.0.3': '9', '1.0.4': '10', '1.1.0': '10', '1.1.1': '11'}
 

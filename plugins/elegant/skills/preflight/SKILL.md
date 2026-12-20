@@ -73,6 +73,7 @@ Launch finder subagents with the Agent tool (`subagent_type: general-purpose`, `
 | Finder | Runs | Covers |
 | --- | --- | --- |
 | **General** | always | Bugs, error handling, edge cases, tests, design. This finder performs the review in `$SKILL_DIR/vendor/requesting-code-review/code-reviewer.md` (from obra/superpowers; it scored best in the benchmark) with lenses L1 and L3 added. |
+| **Hunks** (one or more) | over 700 changed lines, generated files aside | Every changed line, by one reader each. See "Hunk readers" below. |
 | **Contracts** | always | L2: docs vs code, every copy of a changed fact across this repo and its siblings, rules that contradict each other, API and MCP parity, versions, release placeholders, values across layers, identifiers and keys, external API limits. |
 | **Security** | `signals.security`, `signals.data`, `signals.ci`, `signals.dependencies` or `signals.shell` is non-empty, or the user asked for a security review | L6, plus the scanner hits for secrets, migrations, workflows and dependencies. |
 | **Performance and quality** | `signals.performance` or `signals.client` is non-empty | L7 (hot paths only) and L8 (code quality, at most 3 candidates). |
@@ -82,12 +83,18 @@ Launch finder subagents with the Agent tool (`subagent_type: general-purpose`, `
 
 Every finder also gets this repo's L5 checks. L5 is not split by area, so give each finder all of them.
 
-Sizing:
-- **Large:** split General by area, one General finder per package or folder group of about 1,500 changed lines (server and client, or one per app). Over 3,000 lines, split Contracts and Standards the same way. Label each split finder with its area, such as "General (auth)", so the ledger still scores it as General. Verify the top 20 candidates, plus 8 for each split finder beyond the first. In the ledger, a 286-file PR reviewed with one General finder drew 20 misses, and a 106-file PR drew 15.
-- **Quick** (only when the user asks for one, Step 1): two finders. One is the General finder exactly as in a full review; the other covers L2 and L6, plus L4 when the change adds a contract. Verify at most 8 candidates, and say that it was a quick pass. In testing, a quick pass led by ponytail's checks in place of General caught less than half as much.
-- **Push mode:** size by the increment, and include the earlier findings in each finder's prompt. A small increment still gets finders, never an inline read by the main thread. An increment that adds a migration, or adds or redefines a database function, gets the full set whatever its line count. In the ledger, an inline push review passed a three-function migration that the Contracts lens would have checked, and a reviewer outside Preflight caught a Major bug in it.
+**Hunk readers.** A finder with a lens picks where to look, so on a large diff it samples. Hunk readers cover the rest: each owns one slice, and answers for every unit in it.
+1. `python3 "$SKILL_DIR/scripts/slices.py" --base <base> --head <head> [--working-tree]` cuts the diff into slices of about 600 changed lines and prints their folder.
+2. Launch one reader per slice, in the same message as the finders, with the template in `$SKILL_DIR/references/hunk-reader.md`. Label them "Hunks 1", "Hunks 2" and so on.
+3. When they return, run `slices.py check --out <folder>`. It names every unit without a verdict. Send those back to their reader (SendMessage), or to a new one if it is gone. A slice that still has gaps after that goes on the report as "not read".
+4. Their findings are candidates like any other. Read them from `walk<k>.md` and triage them with the rest.
 
-Finders aim for recall, because Step 4 removes the noise. Each finder has a budget of 30 tool calls and only reads and searches; running code is the verifiers' job (`finder.md`). In testing, the slowest finders took 17 minutes and 80 tool calls each, and every check waited for them.
+Sizing:
+- **Large:** hunk readers replace the split of General by area: run one General finder. Over 3,000 lines, split Contracts and Standards by area, one per package or folder group. Label each split finder with its area, such as "Contracts (auth)", so the ledger still scores it as Contracts.
+- **Quick** (only when the user asks for one, Step 1): two finders. One is the General finder exactly as in a full review; the other covers L2 and L6, plus L4 when the change adds a contract. Verify at most 8 candidates, and say that it was a quick pass. In testing, a quick pass led by ponytail's checks in place of General caught less than half as much.
+- **Push mode:** size by the increment (hunk readers too: `slices.py --base <last reviewed>`, or the PR's base when main was merged in since, so main's own changes are not sliced), and include the earlier findings in each finder's prompt. A small increment still gets finders, never an inline read by the main thread. An increment that adds a migration, or adds or redefines a database function, gets the full set whatever its line count. In the ledger, an inline push review passed a three-function migration that the Contracts lens would have checked, and a reviewer outside Preflight caught a Major bug in it.
+
+Finders aim for recall, because Step 4 removes the noise. Each finder has a budget of 30 tool calls (a hunk reader 45) and only reads and searches; running code is the verifiers' job (`finder.md`). In testing, the slowest finders took 17 minutes and 80 tool calls each, and every check waited for them.
 
 **Probes.** Verifiers may write throwaway scripts under `/tmp/preflight-probes/<repo>-<head8>/` (one folder per review, so parallel reviews don't collide), never in the repo, and run them with `bun --no-install`, `node`, or `python3 -I`, whichever the repo uses. Finders don't run code. Tell every subagent the folder.
 - **Mutation checks:** to mutate code, copy it first (`git archive <head> | tar -x -C /tmp/preflight-probes/<name>`). Never use a worktree or checkout, because the main checkouts are shared.
@@ -104,10 +111,10 @@ First triage in the main thread:
 2. Drop a candidate in triage only when a "Never flag" entry clearly covers it: same kind of claim, same kind of file, and none of the entry's exceptions apply. The entries come from the repo's `REVIEW.md` (checked in; authoritative for that repo) and `precedents.md` (cross-repo rules, and repo rules for a repo with no `REVIEW.md` yet). In testing, broad matching in triage threw away two real findings. When a match is a judgment call, keep the candidate and let its verifier weigh the entry against the code.
    - The entries that matter for a candidate are the `**` ones plus those whose path glob matches one of its sites. With no `REVIEW.md`, take them from `precedents.md`'s "All repos" section and this repo's own section only. The context file and the brief carry them to the checks.
 3. The General finder may return obra's "Declined to judge" list. Promote a line from it only if it names a concrete trigger.
-4. Rank by proposed severity. Verify the top 20 (more on a split review, Step 3), and list the rest as "not verified (cap)".
+4. Rank by proposed severity. The top 20, and every Critical and Major candidate past them, get a check each. The Minor ones left share checks, up to four to a check. List the Trivial ones left as "not verified (cap)".
 
 Then verify them in one round, at the usual effort (do not pass `effort`: at medium, checks let through more false findings). Send the checks in batches of at most 12 per message; send the next batch once every check in the last one has returned. The harness runs at most 20 subagents at a time across the whole session, so a larger message fails with "Concurrent subagent limit reached"; retry a launch that fails that way once, after its batch returns.
-- **Every candidate gets its own fresh `general-purpose` subagent,** whatever its severity, and it may run code to settle the claim. In testing, one checker shared by several minor candidates threw out real findings.
+- **Each of those candidates gets its own fresh `general-purpose` subagent,** and it may run code to settle the claim. Only Minor candidates past the top 20 share one, up to four each, told to read the code fresh for each claim. In early testing a shared checker threw out real findings. In a later test, six shared checkers kept 19 of 22 findings the author had fixed; that test held no false claims, so it says nothing about what they let through.
 - **A candidate about a project check with its own procedure** (a profile can give one): the context file's Project checks section carries the procedure, so tell its checker to follow it.
 
 Each check's prompt is short, because the context file holds the scope, the repo notes, the "Never flag" entries and the checking steps:
