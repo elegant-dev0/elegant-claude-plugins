@@ -11,10 +11,12 @@ numbers its units H1..Hn. A unit is a hunk, or a piece of one: a new file is one
 it is, so a hunk over --unit changed lines (80) is cut where a new function, test or section
 starts. In testing, a 400-line migration read as one unit got one verdict and hid three bugs.
 Generated files are left out and named in the summary. A change that would need more than --max
-slices (12) gets bigger ones instead, and the summary's "cap" says how big.
+slices (12) gets bigger ones instead, and the summary's "cap" says how big. The default DIR is keyed
+on the branch and head, so two reviews at one commit on different branches keep apart.
 
-The second form reads the readers' reports, walk1.md, walk2.md, ... in DIR, and lists every unit
-that has no row in its reader's WALK table. It exits 1 when any is missing, or a report is.
+The second form reads the readers' reports, walk1.md, walk2.md, ... in DIR, plus any walk<k>b.md
+a replacement reader wrote, and lists every unit with no verdict in a WALK row: no row, an empty
+verdict, or "not reached". It exits 1 when any is missing, or a report is.
 
 It reads only git, and the files git shows.
 """
@@ -35,12 +37,16 @@ START = re.compile(
     r'|(?:export|async|function|class|interface|type|enum|def|func|fn|pub|impl|struct|const|let|var)\b'
     r'|\s{0,4}(?:describe|it|test|beforeEach|afterEach)(?:\.\w+)*\('
     r'|(?i:create|alter|drop|grant|revoke|insert|update|delete|comment on)\b|-- |/\*\*|@)')
-ROW = re.compile(r'^[\s|*`-]*(H\d+(?:\s*(?:-|–|,|to|and)\s*H?\d+)*)')
+ROW = re.compile(r'^[\s|*`\[-]*(H\d+(?:\s*(?:-|–|,|to|and)\s*H?\d+)*)\]?')
+NO_VERDICT = re.compile(r'^\W*(?:not (?:reached|read|done)|skipped|todo|tbd|n/?a)?\W*$', re.I)
+HEADER = re.compile(r'(?m)^(?:rename from|rename to|copy from|copy to|old mode|new mode) .*$')
 
 
 def git(*args):
-    r = subprocess.run(['git', *args], capture_output=True, text=True, errors='replace')
-    if r.returncode not in (0, 1):
+    # quotePath off: a path with an accent is otherwise printed in quotes and octal escapes.
+    r = subprocess.run(['git', '-c', 'core.quotePath=false', *args], capture_output=True, text=True, errors='replace')
+    # Exit 1 is "there are differences" for diff --no-index, unless git says it failed.
+    if r.returncode not in (0, 1) or re.search(r'(?m)^(error|fatal):', r.stderr):
         raise SystemExit(f'git {args[0]} failed: {r.stderr.strip()[:300]}')
     return r.stdout
 
@@ -76,17 +82,22 @@ def units(diff, unit):
         head = hunks[0]
         m = re.search(r'(?m)^\+\+\+ b/(.*?)\t?$', head) or re.search(r'(?m)^--- a/(.*?)\t?$', head) \
             or re.search(r'(?m)^rename to (.*)$', head) or re.match(r'diff --git a/.* b/(.*)', head)
+        if not m:
+            raise SystemExit(f'cannot read the path in: {head.splitlines()[0][:200]}')
         path = m.group(1)
         if len(hunks) == 1:
             yield path, 0, head.strip(), 1  # a rename, a mode change or a binary file
+        note = '\n'.join(HEADER.findall(head))  # a rename or mode change, shown on the file's first unit
         for h in hunks[1:]:
             for start, text, n in pieces(h, unit):
-                yield path, start, text, n
+                yield path, start, (note + '\n' + text if note else text), n
+                note = ''
 
 
 def stem(path):
     """Sort key that puts a file next to its tests, so one reader sees both."""
-    return re.sub(r'([._-](test|spec|stories))?\.\w+$', '', os.path.basename(path)).lower()
+    name = re.sub(r'^test_', '', os.path.basename(path))  # Python's test_x.py beside x.py
+    return re.sub(r'([._-](test|spec|stories))?\.\w+$', '', name).lower()
 
 
 def pack(us, cap):
@@ -119,7 +130,9 @@ def rows(report):
     seen = set()
     for line in report[m.end():].splitlines() if m else []:
         r = ROW.match(line)
-        if not r or '|' not in line[r.end():]:
+        rest = (line[r.end():] if r else '').rstrip()
+        cells = rest[:-1 if rest.endswith('|') else None].split('|')[1:]  # "H1 | attack | verdict |"
+        if len(cells) < 2 or NO_VERDICT.match(cells[-1]):
             continue
         nums = re.findall(r'(-|–|to)?\s*H?(\d+)', r.group(1))
         prev = None
@@ -139,12 +152,15 @@ def check(out):
         k = re.search(r'(\d+)\.txt$', p).group(1)
         with open(p) as f:
             want = int(re.match(r'\d+', f.readline()).group(0))
-        walk = os.path.join(out, f'walk{k}.md')
-        if not os.path.isfile(walk):
+        walks = sorted(glob.glob(os.path.join(out, f'walk{k}.md')) + glob.glob(os.path.join(out, f'walk{k}[a-z].md')))
+        if not walks:
             missing[k] = 'no report'
             continue
-        with open(walk) as f:
-            gone = sorted(set(range(1, want + 1)) - rows(f.read()))
+        seen = set()
+        for w in walks:
+            with open(w) as f:
+                seen |= rows(f.read())
+        gone = sorted(set(range(1, want + 1)) - seen)
         if gone:
             missing[k] = [f'H{n}' for n in gone]
     print(json.dumps({'slices': len(slices), 'missing': missing}))
@@ -180,14 +196,21 @@ def main():
         else:
             us.append(u)
     us.sort(key=lambda u: (stem(u[0]), u[0]))  # stable: units of one file keep their order
+    branch = git('rev-parse', '--abbrev-ref', 'HEAD').strip()
+    key = re.sub(r'[^A-Za-z0-9._-]+', '_', branch if branch != 'HEAD' else 'detached')
     out = opt('--out') or os.path.join(os.path.abspath(git('rev-parse', '--git-common-dir').strip()),
-                                       'preflight', f'slices-{head[:8]}')
+                                       'preflight', f'slices-{key}-{head[:8]}')
     os.makedirs(out, exist_ok=True)
     for old in glob.glob(os.path.join(out, 'slice*.txt')) + glob.glob(os.path.join(out, 'walk*.md')):
         os.remove(old)
-    cap = max(cap, -(-sum(u[3] for u in us) // int(opt('--max', MAX))))
+    most = int(opt('--max', MAX))
+    cap = max(cap, -(-sum(u[3] for u in us) // most))
+    packed = pack(us, cap)
+    while len(packed) > most:  # files move whole, so a fair share per slice can still leave too many
+        cap = int(cap * 1.25) + 1
+        packed = pack(us, cap)
     summary = []
-    for k, s in enumerate(pack(us, cap), 1):
+    for k, s in enumerate(packed, 1):
         text, last = [f'{len(s)} units, H1..H{len(s)}'], None
         for j, (path, start, body, n) in enumerate(s, 1):
             if path != last:

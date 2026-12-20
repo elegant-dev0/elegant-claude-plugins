@@ -6,8 +6,8 @@ Usage (from the repo root, after scope.py and brief.py):
 
 --scope is scope.py's JSON output saved to a file. The context file holds what every subagent
 prompt used to repeat: the scope, this repo's notes, the "Never flag" entries, the finder rules
-and return format, and the checking steps. Each prompt then holds only its own task (a lens, or
-one candidate), so the main thread writes 20 short prompts instead of 20 long ones. In testing,
+and return format, and the checking steps. Each prompt then holds only its own task (a lens, one
+candidate, or the few a shared check gets), so the main thread writes 20 short prompts instead of 20 long ones. In testing,
 writing the long ones took 11 of a review's 36 minutes.
 
 Reads only the skill's references, git, and the files given. Prints a JSON summary with its path.

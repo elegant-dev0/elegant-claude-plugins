@@ -133,7 +133,11 @@ def main():
         ('a line that says little is judged with its neighbours', L.already_read(web, t(224), runs) is False),
         ('a thread on a deleted line is unknown', L.already_read(web, left, runs) is None),
         ('a run with no recorded commit is unknown', L.already_read(web, t(202), []) is None),
-        ('a missing reviewed commit leaves it unknown', L.already_read(web, t(223), runs + [{'commit': 'f' * 40, 'at': None}]) is None),
+        ('a missing reviewed commit means try later', L.already_read(web, t(223), runs + [{'commit': 'f' * 40, 'at': '2026-10-24T10:00:00Z'}]) == 'later'),
+        ('a failed lookup of posted reviews means try later', L.already_read(web, t(200), None) == 'later'),
+        ('a review dated after the thread cannot say False', L.already_read(web, t(223), [{'commit': c1, 'at': '2026-10-25T00:00:00Z'}]) is None),
+        ('a review of uncommitted work cannot say False', L.already_read(web, t(223), [{**runs[0], 'scope': 'working-tree'}]) is None),
+        ('a review of uncommitted work can still say True', L.already_read(web, t(200), [{**runs[0], 'scope': 'working-tree'}]) is True),
         ('no local repo is unknown', L.already_read(None, t(202), runs) is None),
     ]
     # A run settled before alreadyRead existed is read once more, keeps its settle date, and survives a failed lookup.
@@ -144,12 +148,50 @@ def main():
     again = lambda pr_fn: L.settle(led, pr_fn=pr_fn, threads_fn=lambda repo, pr: threads.get((repo, pr), []), reviews_fn=lambda repo, pr: [])
     again(lambda repo, run: None)
     kept = app['settled'] is s
-    redone = again(lambda repo, run: prs.get(repo)), again(lambda repo, run: prs.get(repo))
+    redone = tuple(again(lambda repo, run: prs.get(repo)) for _ in range(4))
     checks += [
         ('a failed lookup keeps the earlier outcome', kept),
-        ('an older settled run is read once more, then left alone', redone == (1, 0)),
+        ('an older settled run is read once more, and an unfetchable commit three times in all', redone == (1, 1, 0, 0)),
         ('reading it again keeps its settle date', app['settled']['at'] == '2026-10-25T00:00:00+00:00'
          and any(o.get('alreadyRead') is True for o in app['settled']['others'])),
+    ]
+
+    # A gh failure is not "no reviews": nothing is decided, and the next settle tries again.
+    for o in app['settled']['others']:
+        o.pop('alreadyRead', None); o.pop('readTries', None)
+    app['reviewed'] = [{'commit': c1, 'at': '2026-10-25T00:00:00Z'}]  # only a late entry, as old runs have
+    L.settle(led, pr_fn=lambda repo, run: prs.get(repo), threads_fn=lambda repo, pr: threads.get((repo, pr), []), reviews_fn=lambda repo, pr: None)
+    gh_down = {o['line']: (o.get('alreadyRead'), o.get('readTries')) for o in app['settled']['others'] if o['path'] == 'lib/c.ts'}
+    L.settle(led, pr_fn=lambda repo, run: prs.get(repo), threads_fn=lambda repo, pr: threads.get((repo, pr), []), reviews_fn=lambda repo, pr: runs)
+    gh_up = {o['line']: o.get('alreadyRead') for o in app['settled']['others'] if o['path'] == 'lib/c.ts'}
+    real_run = L.shared.run
+    L.shared.run = lambda args, cwd=None: (False, 'HTTP 502')
+    failed = L.posted_reviews('acme/web', 172)
+    L.shared.run = lambda args, cwd=None: (True, f'{c1}\t2026-10-24T10:00:00Z\n')
+    posted = L.posted_reviews('acme/web', 172)
+    L.shared.run = real_run
+    # A renamed file is read under its old name; a new copy of an old line is not the old line.
+    c3 = commit(web, 'lib/g.ts', open(os.path.join(web, 'lib/c.ts')).read())
+    subprocess.run(['git', '-C', web, 'rm', '-q', 'lib/c.ts'], check=True)
+    subprocess.run(['git', '-C', web, '-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false',
+                    'commit', '-qm', 'rename'], check=True)
+    c3 = subprocess.run(['git', '-C', web, 'rev-parse', 'HEAD'], capture_output=True, text=True).stdout.strip()
+    moved = thread(None, 'lib/g.ts', 200, [('bot', 'x')], on=c3)
+    copy = old + '}\n// new block\nconst value_number_5 = load(5);\n'
+    c4 = commit(web, 'lib/c.ts', copy)
+    dup = thread(None, 'lib/c.ts', len(copy.splitlines()), [('bot', 'x')], on=c4)
+    fetches = []
+    real_git = L.shared.git
+    L.shared.git = lambda d, *a: fetches.append(a) or (False, '')
+    for _ in range(3):
+        L.already_read(web, t(202), [{'commit': 'e' * 40, 'at': '2026-10-24T10:00:00Z'}])
+    L.shared.git = real_git
+    checks += [
+        ('a failed gh call decides nothing, and is tried again', gh_down[200] == (None, 1) and gh_up[200] is True),
+        ('posted_reviews says None when gh fails, not []', failed is None and posted == [{'commit': c1, 'at': '2026-10-24T10:00:00Z'}]),
+        ('a file renamed since the review is read under its old name', L.already_read(web, moved, runs) is True),
+        ('a new copy of a line the file had is not taken for it', L.already_read(web, dup, runs) is False),
+        ('a commit that cannot be had is fetched once', len(fetches) == 1),
     ]
 
     L.save(led)
@@ -168,9 +210,9 @@ def main():
         ('old version labels map to the skill VERSION', [L.version_of(v) for v in ('1.0.3', 'oldname 1.1.1', 'oldname-1.1.1', '11', None)]
          == ['9', '11', '11', '11', None]),
         ('finder labels map to the finders they name', [L.finder_names(n) for n in ('Claims+Standards', 'Performance and quality',
-         'Security and performance', 'Perf', 'General A', 'General-MCP', 'Contracts (app review)', 'Contracts/Design',
+         'Security and performance', 'Perf', 'General A', 'Hunks 1', 'General-MCP', 'Contracts (app review)', 'Contracts/Design',
          'scanner', 'push review 0e4a30ce', 'self review', None)]
-         == [['Claims', 'Standards'], ['Performance'], ['Security', 'Performance'], ['Performance'], ['General'], ['General'],
+         == [['Claims', 'Standards'], ['Performance'], ['Security', 'Performance'], ['Performance'], ['General'], ['Hunks'], ['General'],
              ['Contracts'], ['Contracts', 'Design'], ['scanner'], ['other'], ['other'], [None]]),
         ('report counts misses by the reviewer that raised them', r['missesBy'] == {'coderabbitai': 1}),
         ('a rate counts findings with no outcome beside it', L.rate({'fixed': 3, 'declined': 1, 'open': 2}) == '3/4 fixed, 2 no outcome'

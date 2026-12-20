@@ -85,14 +85,14 @@ Every finder also gets this repo's L5 checks. L5 is not split by area, so give e
 
 **Hunk readers.** A finder with a lens picks where to look, so on a large diff it samples. Hunk readers cover the rest: each owns one slice, and answers for every unit in it.
 1. `python3 "$SKILL_DIR/scripts/slices.py" --base <base> --head <head> [--working-tree]` cuts the diff into slices of about 600 changed lines and prints their folder.
-2. Launch one reader per slice, in the same message as the finders, with the template in `$SKILL_DIR/references/hunk-reader.md`. Label them "Hunks 1", "Hunks 2" and so on.
-3. When they return, run `slices.py check --out <folder>`. It names every unit without a verdict. Send those back to their reader (SendMessage), or to a new one if it is gone. A slice that still has gaps after that goes on the report as "not read".
-4. Their findings are candidates like any other. Read them from `walk<k>.md` and triage them with the rest.
+2. Launch one reader per slice, in the same message as the finders, with the template in `$SKILL_DIR/references/hunk-reader.md`. Label them "Hunks 1", "Hunks 2" and so on. The harness runs at most 20 subagents at a time, so finders and readers together stay at 20 or fewer per message: launch the readers left over as the first agents return, and retry a launch that fails with "Concurrent subagent limit reached" once, after its batch returns.
+3. When they return, run `slices.py check --out <folder>`. It names every unit with no verdict: no WALK row, an empty verdict, or "not reached". Send those back to their reader (SendMessage). If the reader is gone, give the units to a new one with the same template, but have it write `walk<k>b.md`, so the first report and its findings stay; `check` reads both. A slice that still has gaps after that goes on the report's "Not checked" line as "not read", with its units.
+4. Their findings are candidates like any other. Read them from `walk<k>.md` (and `walk<k>b.md`), and restate each in the finder return format before triage: give it an id (`Hunks<k>-<n>`), take its anchor from the line at head, and keep the reader's trigger as its evidence until the check finds more.
 
 Sizing:
 - **Large:** hunk readers replace the split of General by area: run one General finder. Over 3,000 lines, split Contracts and Standards by area, one per package or folder group. Label each split finder with its area, such as "Contracts (auth)", so the ledger still scores it as Contracts.
 - **Quick** (only when the user asks for one, Step 1): two finders. One is the General finder exactly as in a full review; the other covers L2 and L6, plus L4 when the change adds a contract. Verify at most 8 candidates, and say that it was a quick pass. In testing, a quick pass led by ponytail's checks in place of General caught less than half as much.
-- **Push mode:** size by the increment (hunk readers too: `slices.py --base <last reviewed>`, or the PR's base when main was merged in since, so main's own changes are not sliced), and include the earlier findings in each finder's prompt. A small increment still gets finders, never an inline read by the main thread. An increment that adds a migration, or adds or redefines a database function, gets the full set whatever its line count. In the ledger, an inline push review passed a three-function migration that the Contracts lens would have checked, and a reviewer outside Preflight caught a Major bug in it.
+- **Push mode:** size by the increment (hunk readers too: `slices.py --base <last reviewed>`, or the PR's base when main was merged in since, or when `increment.rebasedOrForced` is true, so main's own changes are not sliced), and include the earlier findings in each finder's and reader's prompt. A small increment still gets finders, never an inline read by the main thread. An increment that adds a migration, or adds or redefines a database function, gets the full set whatever its line count. In the ledger, an inline push review passed a three-function migration that the Contracts lens would have checked, and a reviewer outside Preflight caught a Major bug in it.
 
 Finders aim for recall, because Step 4 removes the noise. Each finder has a budget of 30 tool calls (a hunk reader 45) and only reads and searches; running code is the verifiers' job (`finder.md`). In testing, the slowest finders took 17 minutes and 80 tool calls each, and every check waited for them.
 
@@ -124,6 +124,15 @@ You are a check in a Preflight review of <repo> at <head8>. Read <context file> 
 notes, Never flag and Checking sections are your instructions. Then use the brief it names.
 Your probe folder: <probe folder>/<candidate id>/.
 <Project check with a procedure:> Follow the procedure for <check name> in the context file's Project checks.
+Candidate <id>, from the <name> finder, after triage:
+<the candidate in the finder return format, with every site>
+```
+
+A shared check gets the same prompt with this in place of the last two lines, and one candidate block per id:
+
+```
+This is a shared check of <n> Minor candidates. Settle each one on its own: read the code fresh for it,
+spend up to 15 tool calls on it, and return one Return block per id.
 Candidate <id>, from the <name> finder, after triage:
 <the candidate in the finder return format, with every site>
 ```
@@ -180,7 +189,7 @@ The ledger (`scripts/ledger.py`, kept at `~/.claude/preflight/ledger.json`) is h
   - the fix rate by skill version, finder and severity, with the findings that have no outcome (never posted as a thread) counted beside it;
   - the misses: other reviewers' findings the author fixed, on code a review had already read when they were raised, nowhere near one of ours, marked when a check refuted a candidate at that spot, and counted by the reviewer that raised them. A reviewer the team stops using leaves its share of misses with nobody else to catch them. Findings on code no recorded review had read yet are counted apart: those are about when the review ran, not what it can find;
   - our declined findings.
-- **A team's shared results.** When the profile sets `"sharedResults": true`, its folder is a clone of the team's profile repo. `sync` and `settle` then also write this reviewer's runs to `results/<login>/` there and push them (`scripts/shared.py`). `report`, run in one of the profile's repos, pulls and covers everyone's runs, with a By reviewer table; `--mine` reports this machine alone. Say so in one line when `sync` reports a push that failed: the commit waits for the next sync.
+- **A team's shared results.** When the profile sets `"sharedResults": true`, its folder is a clone of the team's profile repo. `sync` and `settle` then also write this reviewer's runs to `results/<login>/` there and push them (`scripts/shared.py`). `report`, run in one of the profile's repos, pulls and covers everyone's runs, with a By reviewer table; `--mine` reports this machine alone. Shared runs carry no local paths, so `report` reads a teammate's newly closed PRs from this machine's clone of the same repo; a repo this machine has never reviewed leaves their misses under "can't be told" until their owner runs `settle`. Say so in one line when `sync` reports a push that failed: the commit waits for the next sync.
 - **Act on it, then record the change.** Never edit this skill where it is installed (`$SKILL_DIR`, under `~/.claude/plugins/`): the next plugin update replaces it, and the change is lost. A change goes where it lasts:
   - A miss that recurs and is particular to this project becomes a check in the profile's `checks.md`, in `~/.claude/preflight/profiles/<name>/`. With no profile, it is a rule for the repo's AGENTS.md or CLAUDE.md, or a CI check.
   - A decline that recurs becomes a "Never flag" line in the repo's `REVIEW.md` (Step 6), or in the profile's `never-flag.md`.

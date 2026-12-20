@@ -96,13 +96,47 @@ def main():
     ok('a range counts, and a unit without its row is named', code == 1 and c['missing'] == {'1': ['H3']}, c)
 
     code, few = run(repo, '--base', base, '--head', head, '--cap', '100', '--max', '2', '--out', out)
-    ok('a huge change gets bigger slices, not more of them', len(few['slices']) <= 3 and few['cap'] > 400, few)
+    ok('a huge change gets bigger slices, not more of them', len(few['slices']) <= 2 and few['cap'] > 400, few)
+
+    with open(os.path.join(out, 'walk1.md'), 'w') as f:
+        f.write('WALK\n' + ''.join(f'H{i} | a | b\n' for i in range(1, n - 2)) + f'H{n - 2} | a |\n'
+                + f'H{n - 1}-H{n} | not reached |\n')
+    code, c = run(repo, 'check', '--out', out)
+    ok('an empty or "not reached" verdict is not a verdict', c['missing'].get('1') == [f'H{i}' for i in (n - 2, n - 1, n)], c)
+    with open(os.path.join(out, 'walk1b.md'), 'w') as f:
+        f.write(f'WALK\n[H{n - 2}] | a | b\nH{n - 1} | a | b\nH{n} | a | b\n')
+    code, c = run(repo, 'check', '--out', out)
+    ok("a replacement reader's report adds to the first one", '1' not in c['missing'], c)
 
     write(repo, {'lib/new.ts': 'fresh\n', 'sub/keep.ts': 'k\nedited\n'})
     code, r = run(os.path.join(repo, 'sub'), '--base', base, '--head', head, '--working-tree', '--out', out)
     text = body(out)
     ok('the working tree adds untracked and uncommitted work, from a subfolder too', '+fresh' in text and '+edited' in text)
     ok('a new run clears the old reports', not any(x.startswith('walk') for x in os.listdir(out)))
+
+    big = {f'm{i:02}.ts': ''.join(f'v{i}.{j}\n' for j in range(350)) for i in range(20)}
+    write(repo, big)
+    big_head = commit(repo, 'twenty files')
+    code, r = run(repo, '--base', head, '--head', big_head, '--out', out)
+    ok('--max caps the slice count even when files move whole', code == 0 and len(r['slices']) <= 12, r.get('slices'))
+
+    write(repo, {'docs/café.md': 'é\n', 'ledger.py': 'a = 1\n', 'test_ledger.py': 'b = 2\n', 'zz.py': 'z\n'})
+    g(repo, 'mv', 'lib/a.ts', 'lib/b.ts')
+    write(repo, {'lib/b.ts': open(os.path.join(repo, 'lib/b.ts')).read().replace('line 50\n', 'fifty\n')})
+    write(repo, {'sub/keep.ts': 'k\nedited\nagain\n'})
+    os.chmod(os.path.join(repo, 'sub/keep.ts'), 0o755)
+    odd = commit(repo, 'odd shapes')
+    write(repo, {'notas/señal.ts': 'n\n'})
+    code, r = run(repo, '--base', big_head, '--head', odd, '--working-tree', '--cap', '100000', '--out', out)
+    text = body(out)
+    ok('paths with accents are read, committed or untracked', code == 0 and '===== docs/café.md' in text
+       and '===== notas/señal.ts' in text, r if code else '')
+    ok('a renamed and edited file says it was renamed', 'rename from lib/a.ts' in text and '+fifty' in text)
+    ok('a mode change shows on the edited file', 'new mode 100755' in text)
+    names = re.findall(r'(?m)^===== (.*)$', text)
+    ok('test_x.py sits next to x.py', names.index('test_ledger.py') == names.index('ledger.py') + 1, names)
+    code, r = run(repo, '--base', big_head, '--head', odd)
+    ok('the default folder is keyed on branch and head', code == 0 and r['out'].endswith(f'slices-main-{odd[:8]}'), r)
     ok('a bad SHA is an error', run(repo, '--base', 'nope', '--head', head, '--out', out)[0] != 0)
     shutil.rmtree(T)
     print(f'\n{len(fails)} failed' if fails else '\nall passed')

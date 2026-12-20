@@ -145,7 +145,7 @@ def sync(led):
             # lastReviewed moves on with each review, so keep every commit it has named
             past = run.setdefault('reviewed', [])
             if data.get('lastReviewed') and data['lastReviewed'] not in [p['commit'] for p in past]:
-                past.append({'commit': data['lastReviewed'], 'at': data.get('reviewedAt')})
+                past.append({'commit': data['lastReviewed'], 'at': data.get('reviewedAt'), 'scope': scope})
             seen += 1
     return seen
 
@@ -176,11 +176,13 @@ def gh_pr(repo, run):
 
 
 def posted_reviews(slug, number):
-    """The commits our posted reviews name: runs from before the ledger kept every commit have only these."""
-    r = subprocess.run(['gh', 'api', f'repos/{slug}/pulls/{number}/reviews?per_page=100', '--paginate', '-q',
-                        f'.[] | select(.body | startswith("{TAG}")) | [.commit_id, .submitted_at] | @tsv'], capture_output=True, text=True)
-    rows = [ln.split('\t') for ln in r.stdout.splitlines()] if r.returncode == 0 else []
-    return [{'commit': c, 'at': at} for c, at in rows]
+    """The commits our posted reviews name: runs from before the ledger kept every commit have only these.
+    None when gh fails, which is not the same as no reviews."""
+    ok, out = shared.run(['gh', 'api', f'repos/{slug}/pulls/{number}/reviews?per_page=100', '--paginate', '-q',
+                          f'.[] | select(.body | startswith("{TAG}")) | [.commit_id, .submitted_at] | @tsv'])
+    if not ok:
+        return None
+    return [{'commit': c, 'at': at} for c, at in (ln.split('\t') for ln in out.splitlines() if '\t' in ln)]
 
 
 def when(at):
@@ -191,45 +193,83 @@ def when(at):
     return t if t.tzinfo else t.replace(tzinfo=datetime.timezone.utc)
 
 
-def file_at(root, commit, path):
-    """The file's lines at a commit, [] when the commit has no such file, None when the commit can't be had."""
-    if not git(root, 'rev-parse', '-q', '--verify', f'{commit}^{{commit}}'):
-        git(root, 'fetch', '-q', '--no-tags', '--no-write-fetch-head', 'origin', commit)
-        if not git(root, 'rev-parse', '-q', '--verify', f'{commit}^{{commit}}'):
-            return None
+_have = {}  # (root, commit) -> whether this clone has it, after at most one fetch
+
+
+def have(root, commit):
+    if (root, commit) not in _have:
+        ok = bool(git(root, 'rev-parse', '-q', '--verify', f'{commit}^{{commit}}'))
+        if not ok:  # bounded, and never a credential prompt (shared.run)
+            shared.git(root, 'fetch', '-q', '--no-tags', '--no-write-fetch-head', 'origin', commit)
+            ok = bool(git(root, 'rev-parse', '-q', '--verify', f'{commit}^{{commit}}'))
+        _have[(root, commit)] = ok
+    return _have[(root, commit)]
+
+
+def file_at(root, commit, path, later=None):
+    """The file's lines at a commit, [] when the commit has no such file, None when the commit can't be had.
+    With `later`, a commit where the file is at `path`, a file renamed since `commit` is read under its old name."""
+    if not have(root, commit):
+        return None
     r = subprocess.run(['git', '-C', root, 'show', f'{commit}:{path}'], capture_output=True, text=True, errors='replace')
+    if r.returncode != 0 and later and have(root, later):
+        moves, old, i = git(root, 'diff', '-M', '--name-status', '-z', commit, later).split('\0'), None, 0
+        while i < len(moves) - 1:  # status, path; a rename or copy has two paths
+            two = moves[i][:1] in 'RC' and moves[i] != ''
+            if two and moves[i][:1] == 'R' and i + 2 < len(moves) and moves[i + 2] == path:
+                old = moves[i + 1]
+            i += 3 if two else 2
+        if old:
+            r = subprocess.run(['git', '-C', root, 'show', f'{commit}:{old}'], capture_output=True, text=True, errors='replace')
     return [ln.strip() for ln in r.stdout.split('\n')] if r.returncode == 0 else []
 
 
 def already_read(root, t, reviewed, read=file_at):
-    """Had a review read the lines this thread is about before it was raised? None when that can't be told.
+    """Had a review read the lines this thread is about before it was raised? None when that can't be told,
+    'later' when it may be told on another try (a commit that couldn't be fetched, a failed gh call).
 
-    It compares text, not history, so a rebase between the two doesn't matter. Lines that say little ("}")
-    are widened until they can be recognized."""
+    It compares text, not history, so a rebase between the two doesn't matter. The lines are widened until
+    they say enough to recognize ("}" doesn't) and appear only once in the file, so a new copy of a line
+    the file already had is not taken for the old one. Only a review dated before the thread counts, and
+    False needs one: a review of uncommitted work read lines its commit lacks, so it can't say False."""
     on, raised = t.get('raisedOn') or {}, when(((t.get('comments') or [{}])[0]).get('at'))
     if not root or not os.path.isdir(root) or not raised or not on.get('commit') or not on.get('end') or on.get('side') == 'LEFT':
         return None
+    if reviewed is None:
+        return 'later'
     lines = read(root, on['commit'], t['path'])
+    if lines is None:
+        return 'later'
     if not lines or on['end'] > len(lines):
         return None
+    count = lambda text, blk: sum(text[i:i + len(blk)] == blk for i in range(len(text) - len(blk) + 1))
     a, b = on['start'] - 1, on['end']
-    while len(re.findall(r'\w', ''.join(lines[a:b]))) < 20 and (a > 0 or b < len(lines)):
+    while (len(re.findall(r'\w', ''.join(lines[a:b]))) < 20 or count(lines, lines[a:b]) > 1) and (a > 0 or b < len(lines)):
         a, b = max(a - 1, 0), min(b + 1, len(lines))
-    block, unsure = lines[a:b], not reviewed
+    block, later, unknown, checked = lines[a:b], False, False, False
     for r in reviewed:
         at = when(r.get('at'))
-        if at and at > raised:
+        if not at or at > raised:
             continue
-        then = read(root, r['commit'], t['path'])
+        then = read(root, r['commit'], t['path'], on['commit'])
         if then is None:
-            unsure = True
-        elif any(then[i:i + len(block)] == block for i in range(len(then) - len(block) + 1)):
+            later = True
+        elif count(then, block):
             return True
-    return None if unsure else False
+        elif r.get('scope') == 'working-tree':
+            unknown = True
+        else:
+            checked = True
+    return 'later' if later else None if unknown or not checked else False
 
 
 def is_miss(t):
     return t['outcome'] == 'fixed' and not t['nearOurs']
+
+
+def retry(t):
+    """Read again: never read, or the last try could only say "later" (three tries, then left as unknown)."""
+    return 'alreadyRead' not in t or (t['alreadyRead'] is None and 0 < t.get('readTries', 0) < 3)
 
 
 def settle(led, include_open=False, pr_fn=gh_pr, threads_fn=None, reviews_fn=posted_reviews):
@@ -239,8 +279,9 @@ def settle(led, include_open=False, pr_fn=gh_pr, threads_fn=None, reviews_fn=pos
     for key, run in led['runs'].items():
         before = run.get('settled', {})
         final = before.get('prState') in ('MERGED', 'CLOSED')
-        # settled before alreadyRead existed: read its threads once more, on the machine that has the repo
-        if final and not (run.get('repoRoot') and any(is_miss(t) and 'alreadyRead' not in t for t in before.get('others', []))):
+        # settled before alreadyRead existed, or when it could only say "try later": read its threads
+        # once more, on the machine that has the repo
+        if final and not (run.get('repoRoot') and any(is_miss(t) and retry(t) for t in before.get('others', []))):
             continue
         pr = pr_fn(run['repo'], run)
         if final and not pr:
@@ -263,7 +304,8 @@ def settle(led, include_open=False, pr_fn=gh_pr, threads_fn=None, reviews_fn=pos
             if t:
                 f['thread'] = thread_outcome(t)
             f['outcome'] = f['status'] if f['status'] != 'open' else f.get('thread', 'open')
-        others, reviewed = [], None
+        others, reviewed = [], False
+        tries = {(o.get('by'), o.get('path'), o.get('line'), o.get('title')): o.get('readTries', 0) for o in before.get('others', [])}
         for t in threads:
             if t in mine:
                 continue
@@ -272,9 +314,15 @@ def settle(led, include_open=False, pr_fn=gh_pr, threads_fn=None, reviews_fn=pos
                            'title': t.get('title') or title_of(first.get('body')),
                            'nearOurs': near(t, spots), 'nearRefuted': near(t, refuted)})
             if is_miss(others[-1]):
-                if reviewed is None:
-                    reviewed = (run.get('reviewed') or []) + reviews_fn(run['github'], pr['number'])
-                others[-1]['alreadyRead'] = already_read(run.get('repoRoot'), t, reviewed)
+                if reviewed is False:
+                    posted = reviews_fn(run['github'], pr['number'])
+                    reviewed = None if posted is None else (run.get('reviewed') or []) + posted
+                o = others[-1]
+                seen = already_read(run.get('repoRoot'), t, reviewed)
+                if seen == 'later':
+                    o['alreadyRead'], o['readTries'] = None, tries.get((o['by'], o['path'], o['line'], o['title']), 0) + 1
+                else:
+                    o['alreadyRead'] = seen
         run['settled'] = {'at': before['at'] if final else now(), 'prState': pr['state'], 'url': pr.get('url'), 'others': others}
         done += 1
     return done
@@ -368,6 +416,9 @@ def main():
         if p and p.get('sharedResults') and '--mine' not in a:
             team, warning = shared.team(p)
             team['notes'] = led['notes']
+            roots = {r['repo']: r['repoRoot'] for r in led['runs'].values() if r.get('repoRoot')}
+            for r in team['runs'].values():  # shared runs leave local paths out; this machine's clone reads them
+                r.setdefault('repoRoot', roots.get(r['repo']))
             settle(team)  # in memory: PRs that closed since their reviewer last ran settle
         r = report(team or led, a[a.index('--since') + 1] if '--since' in a else None)
         if team:
