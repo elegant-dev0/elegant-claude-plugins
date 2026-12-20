@@ -75,6 +75,34 @@ def glob_rx(g):
     return re.compile('^' + out + '$')
 
 
+C_ESCAPES = {'a': 7, 'b': 8, 't': 9, 'n': 10, 'v': 11, 'f': 12, 'r': 13, '"': 34, '\\': 92}
+
+
+def header_path(rest, prefix):
+    """The path in a ---/+++ header, minus its a/ or b/ prefix; None for /dev/null.
+
+    Git appends a tab to a path with a space in it, and quotes a path with a tab, quote, backslash or
+    control character C-style ("b/t\\tb.py"), even with core.quotePath off.
+    """
+    if rest.startswith('"') and rest.endswith('"') and len(rest) > 1:
+        out, i, s = bytearray(), 0, rest[1:-1]
+        while i < len(s):
+            if s[i] == '\\' and i + 1 < len(s):
+                if s[i + 1] in '01234567':
+                    j = i + 1
+                    while j < min(i + 4, len(s)) and s[j] in '01234567':
+                        j += 1
+                    out.append(int(s[i + 1:j], 8) & 0xFF); i = j
+                    continue
+                out += bytes([C_ESCAPES[s[i + 1]]]) if s[i + 1] in C_ESCAPES else s[i + 1].encode(); i += 2
+            else:
+                out += s[i].encode(); i += 1
+        rest = out.decode('utf-8', 'replace')
+    elif rest.endswith('\t'):
+        rest = rest[:-1]
+    return rest[len(prefix):] if rest.startswith(prefix) else None
+
+
 def changed_lines(diff):
     """(file, text, is_context) for each added, removed or hunk-context line of a unified diff.
 
@@ -86,9 +114,9 @@ def changed_lines(diff):
         if line.startswith('diff --git '):
             cur, old, header = None, None, True
         elif header and line.startswith('--- '):
-            old = line[6:] if line.startswith('--- a/') else None
+            old = header_path(line[4:], 'a/')
         elif header and line.startswith('+++ '):
-            cur = line[6:] if line.startswith('+++ b/') else old
+            cur = header_path(line[4:], 'b/') or old
         elif line.startswith('@@'):
             header = False
             if cur is not None:

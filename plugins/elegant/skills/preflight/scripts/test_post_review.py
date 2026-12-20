@@ -67,23 +67,29 @@ def main():
                    seen[0]['mine'] and seen[1]['ours'] and not seen[1]['mine']))
 
     # A finding outside the diff lives only in the review body, so the next run must read the bodies too.
-    reviews = json.dumps([body, 'Someone else <!-- preflight:fp=app:lib/a.ts:f:inside -->']) + '\n' + json.dumps([None]) + '\n'
+    # A teammate's Preflight review carries the tag and a marker, but was not posted from this account.
+    teammate = '[✈️ Preflight] 1 finding <!-- preflight:fp=app:lib/a.ts:f:inside -->'
+    reviews = (json.dumps([{'body': body, 'user': 'me'}, {'body': teammate, 'user': 'someone'},
+                           {'body': 'Untagged <!-- preflight:fp=app:lib/a.ts:f:inside -->', 'user': 'me'}]) + '\n'
+               + json.dumps([{'body': None, 'user': 'me'}]) + '\n')
     P.gh = lambda args, input_text=None: reviews
-    in_bodies = P.body_fps('o/n', 1)
-    checks.append(("a finding posted in a review body is not posted again; a marker in someone else's review doesn't count",
+    in_bodies = P.body_fps('o/n', 1, 'me')
+    checks.append(("a finding posted in a review body is not posted again; a marker in a teammate's Preflight review doesn't count",
                    in_bodies == {'app:lib/b.ts:g:outside'}
                    and P.build_review({'summary': 'x', 'findings': data['findings'][1:2]}, hunks, in_bodies, 'h')[2] == ['app:lib/b.ts:g:outside']))
     import tempfile
     with tempfile.NamedTemporaryFile('w', suffix='.json', delete=False) as fh:
-        json.dump({'summary': 'x', 'findings': data['findings'][1:2]}, fh)
-    P.list_threads = lambda repo, pr: []
-    P.gh = lambda args, input_text=None: reviews if args[1].endswith('/reviews') else '[]'
+        json.dump({'summary': 'x', 'findings': data['findings'][:2]}, fh)
+    # The inside finding also has an open marked thread, but a teammate started it: it is posted again from this account.
+    P.list_threads = lambda repo, pr: [{'fingerprint': 'app:lib/a.ts:f:inside', 'ours': True, 'mine': False, 'isResolved': False}]
+    P.gh = lambda args, input_text=None: ('me\n' if args[1] == 'graphql' else reviews if args[1].endswith('/reviews') else '[]')
     sys.argv = ['post_review.py', '--repo', 'o/n', '--pr', '1', '--head', 'h', '--findings', fh.name, '--dry-run']
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
         P.main()
     os.unlink(fh.name)
-    checks.append(('a run reads the review bodies before posting', json.loads(buf.getvalue())['skipped_already_open'] == ['app:lib/b.ts:g:outside']))
+    checks.append(("a run reads this account's review bodies and threads before posting, and only those",
+                   json.loads(buf.getvalue())['skipped_already_open'] == ['app:lib/b.ts:g:outside']))
 
     # gh --paginate --jq prints one array per page, each on its own line. A patch may itself contain "][".
     pages = (json.dumps([{'filename': 'a.ts', 'patch': '@@ -1,2 +1,3 @@\n x\n+y = m[0]][1]\n w'}]) + '\n'

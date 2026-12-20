@@ -21,7 +21,7 @@ PREFLIGHT_REPOS (paths joined by the OS path separator) replaces the repo discov
 In a profile with "sharedResults": true (shared.py), sync and settle also push this reviewer's runs
 to the profile's repo, and report, run in one of its repos, covers everyone's runs unless --mine.
 """
-import datetime, glob, hashlib, json, os, re, subprocess, sys
+import datetime, fcntl, glob, hashlib, json, os, re, subprocess, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -69,16 +69,20 @@ def load():
 
 def save(led, base=None):
     """Write the ledger. With `base`, the ledger as this command loaded it, what another command saved meanwhile is
-    kept: a run this command left as it loaded it takes the file's copy, and the file's notes come first."""
+    kept: a run this command left as it loaded it takes the file's copy, and the file's notes come first.
+    A lock file beside the ledger holds read, merge and replace together, so two saves at once cannot both read the
+    old file and the second drop the first's changes. flock is POSIX: macOS and Linux, not Windows."""
     os.makedirs(os.path.dirname(LEDGER), exist_ok=True)
-    if base is not None:
-        disk = load()
-        runs = {**disk['runs'], **{k: r for k, r in led['runs'].items() if r != base['runs'].get(k)}}
-        led.update(disk, runs=runs, notes=disk['notes'] + [n for n in led['notes'] if n not in base['notes']])
-    tmp = f'{LEDGER}.{os.getpid()}.tmp'
-    with open(tmp, 'w') as f:
-        json.dump(led, f, indent=1)
-    os.replace(tmp, LEDGER)
+    with open(LEDGER + '.lock', 'a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)  # released when the file closes
+        if base is not None:
+            disk = load()
+            runs = {**disk['runs'], **{k: r for k, r in led['runs'].items() if r != base['runs'].get(k)}}
+            led.update(disk, runs=runs, notes=disk['notes'] + [n for n in led['notes'] if n not in base['notes']])
+        tmp = f'{LEDGER}.{os.getpid()}.tmp'
+        with open(tmp, 'w') as f:
+            json.dump(led, f, indent=1)
+        os.replace(tmp, LEDGER)
 
 
 def git(path, *args):

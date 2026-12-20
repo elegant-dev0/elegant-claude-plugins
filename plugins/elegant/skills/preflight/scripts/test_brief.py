@@ -51,6 +51,7 @@ def main():
         'lib/still.ts': "import { removedHelper } from './gone'\nexport const kept = removedHelper()\n",
         'lib/old-name.ts': 'export const renamedConst = 1\n' + 'const filler = 0\n' * 20,
         'notes/例.md': 'x\n',
+        'lib/a b.ts': 'export const spaceBase = 1\n', 'lib/t\tb.ts': 'export const tabBase = 1\n',
         '.gitattributes': 'gen/*.ts linguist-generated\n',
         'REVIEW.md': '# Review rules\n\n## Never flag\n\n'
                      '- `**` · Everything rule. · 2026-10-23\n'
@@ -66,7 +67,9 @@ def main():
                 'package.json': '{"peerDependencies": {\n  "ai": "^7.0.107"\n}}\n',
                 'gen/client.ts': 'export const GeneratedThing = 1\n', 'gen/manual/hand.ts': 'export const handWritten = 1\n',
                 'lib/función.ts': 'export const accentedThing = 1\n',
-                'notes/例.md': 'y\n'})
+                'notes/例.md': 'y\n',
+                'lib/a b.ts': 'export const spaceBase = 1\nexport const spacedThing = 2\n',
+                'lib/t\tb.ts': 'export const tabBase = 1\nexport const tabbedThing = 2\n'})
     os.remove(os.path.join(app, 'lib/gone.ts'))
     g(app, 'mv', 'lib/old-name.ts', 'lib/new-name.ts')
     with open(os.path.join(app, 'lib/new-name.ts'), 'a') as f:
@@ -125,6 +128,9 @@ def main():
         ('a .gitattributes * stays in its folder', '### `handWritten`' in funcs),
         ('changed files: an accented path is not quoted', '- notes/例.md' in changed and '\\' not in changed),
         ('an accented file\'s names are found', '### `accentedThing` (changed in lib/función.ts)' in funcs),
+        # git ends a ---/+++ header with a tab when the path has a space, and quotes a path with a tab.
+        ('a path with a space: its names are found', '### `spacedThing` (changed in lib/a b.ts)' in funcs),
+        ('a path with a tab: its names are found', '### `tabbedThing` (changed in lib/t\tb.ts)' in funcs),
         ('changed files: a rename is its new path', '- lib/new-name.ts' in changed and '=>' not in changed),
     ]
 

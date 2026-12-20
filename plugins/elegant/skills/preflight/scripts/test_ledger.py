@@ -246,6 +246,42 @@ def main():
                    [n['text'] for n in both['notes']][-2:] == ['from another session', 'from this session']
                    and both['runs']['acme-api:claude_kit-branch'].get('pr') == 9 and both['runs']['acme-web:claude_offer-check']['pr'] == 173))
 
+    # Two saves that both read the file before either replaces it. A pauses between its read and its replace until
+    # B has saved (or 3s pass: with the lock, B cannot save until A is done). Without the lock, A then writes over B's note.
+    racer = os.path.join(T, 'racer.py')
+    with open(racer, 'w') as f:
+        f.write('''import importlib.util, os, sys, time
+spec = importlib.util.spec_from_file_location('ledger', sys.argv[1]); L = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(L)
+who, sig = sys.argv[2], sys.argv[3]
+def wait(name, secs):
+    end = time.time() + secs
+    while not os.path.exists(os.path.join(sig, name)) and time.time() < end:
+        time.sleep(0.02)
+if who == 'B':
+    wait('a-read', 10)
+led = L.load(); base = {**led, 'notes': list(led['notes'])}
+led['notes'].append({'at': L.now(), 'text': 'race ' + who})
+if who == 'A':
+    real = L.load
+    def paused():
+        disk = real()
+        open(os.path.join(sig, 'a-read'), 'w').close()
+        wait('b-done', 3)
+        return disk
+    L.load = paused
+L.save(led, base)
+if who == 'B':
+    open(os.path.join(sig, 'b-done'), 'w').close()
+''')
+    sig = os.path.join(T, 'race-signals')
+    os.makedirs(sig)
+    procs = [subprocess.Popen([sys.executable, '-I', racer, LEDGER_PY, who, sig], env=os.environ) for who in 'AB']
+    for p in procs:
+        p.wait(timeout=30)
+    raced = [n['text'] for n in L.load()['notes'] if n['text'].startswith('race ')]
+    checks.append(('two saves that read before either replaces both keep their note', sorted(raced) == ['race A', 'race B']))
+
     # A status changed after settle replaces the outcome; an open one keeps its thread's.
     data['findings'][0]['status'] = 'dismissed'
     with open(state, 'w') as f:

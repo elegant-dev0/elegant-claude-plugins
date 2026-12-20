@@ -10,6 +10,7 @@
   "base": "<base sha>",
   "scope": "committed | working-tree",
   "modified": ["<scope.py's uncommitted.modified: tracked files edited but not committed>"],
+  "named": ["<scope.py's named: the FILE arguments the review was limited to; [] for a whole-branch review>"],
   "reviewedAt": "<ISO time>",
   "startedAt": "<ISO time the review began>",
   "branch": "<branch name>",
@@ -44,7 +45,8 @@
 - **Merge, never overwrite.** On every write, keep every earlier finding and update its status. A full review of a branch with a state file still keeps `dismissed` and `addressed` entries, so they are not raised again.
 - Match a new finding to an earlier one by meaning: the same anchor, or the same claim at a nearby site. Titles change between runs; anchors and claims mostly do not.
 - Step 6 (a declined finding) rewrites the state file right away with `status: dismissed` and the user's reason.
-- When the scope was `working-tree`, `lastReviewed` is still head, but the next run will see the uncommitted files as changed. That is expected. The gate (`scripts/pr_gate.py`) does not accept a `working-tree` review whose `modified` list is not empty for a push or a PR, because it read edits the commit does not hold: commit, then review again (or review with `--commits-only`). Untracked files alone don't count against it: they are never pushed.
+- When the scope was `working-tree`, `lastReviewed` is still head, but the next run will see the uncommitted files as changed. That is expected. The gate (`scripts/pr_gate.py`) does not accept a `working-tree` review whose `modified` list is not empty for a push or a PR, because it read edits the commit does not hold: commit, then review again (or review with `--commits-only`). Untracked files alone don't count against it: they are never pushed. `scope.py` does not use such a review as the push-mode baseline either: it reports why in `noBaseline` and reviews in full.
+- Copy `named` from `scope.py` on every write. A review limited to named files did not read the rest of the commit, so the gate refuses a state whose `named` is not empty, and `scope.py` does not use it as the push-mode baseline. Run a full review (no FILE arguments) before a push or a PR.
 
 ## Push mode
 

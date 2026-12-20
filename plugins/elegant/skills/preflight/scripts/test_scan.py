@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Tests for scan.py's built-in checks. Builds a fake repo in a temp folder; touches no real repo.
-External scanners are not needed: a fake `shellcheck` on PATH stands in for one.
+External scanners are not needed: fake `shellcheck`, `gitleaks`, `bun` and `git` on PATH stand in for them.
 
 Usage: python3 test_scan.py [path/to/scan.py]
 """
@@ -18,6 +18,34 @@ for f in "$@"; do
 done
 exit 1
 '''
+
+FAKE_GITLEAKS = '''#!/bin/bash
+case "$FAKE_GITLEAKS" in
+  leak) echo '[{"RuleID":"fake-rule","File":"leak.txt","StartLine":3}]'; exit 1;;
+  error) echo 'gitleaks: could not read the repo' >&2; exit 1;;
+  *) echo '[]'; exit 0;;
+esac
+'''
+
+# Answers from ./package.json, so a test can tell which copy of it was audited.
+FAKE_BUN = '''#!/bin/bash
+[ -n "$FAKE_BUN_GARBAGE" ] && { echo 'error: lockfile not found'; exit 0; }
+grep -q '"evil"' package.json 2>/dev/null || { echo '{}'; exit 0; }
+echo '{"evil":[{"severity":"high","title":"bad","url":"u"}]}'; exit 1
+'''
+
+# Wraps the real git; FAKE_SHOW_FAIL makes `git show` fail as a timeout or broken object would.
+FAKE_GIT = '''#!/bin/bash
+[ "$1" = show ] && [ -n "$FAKE_SHOW_FAIL" ] && { echo 'fatal: boom' >&2; exit 128; }
+exec %s "$@"
+'''
+
+
+def tool(folder, name, body):
+    os.makedirs(folder, exist_ok=True)
+    with open(os.path.join(folder, name), 'w') as f:
+        f.write(body)
+    os.chmod(os.path.join(folder, name), 0o755)
 
 
 def ok(name, cond, extra=''):
@@ -110,6 +138,41 @@ def main():
     ok('bad base: non-zero exit, no JSON', code != 0 and isinstance(out, str) and 'git diff failed' in out, (code, str(out)[:200]))
     code, out = run(repo, '--base', base, '--head', head, env=dict(env, FAKE_FAIL='1'))
     ok('failing scanner: reported as failed', out['tools'].get('shellcheck', '').startswith('failed (exit 3)'), out['tools'])
+
+    # git show failing on a blob that exists at head is a failure, not an empty file.
+    gitdir = os.path.join(T, 'gitbin')
+    tool(gitdir, 'git', FAKE_GIT % shutil.which('git'))
+    genv = dict(env, PATH=gitdir + os.pathsep + env['PATH'], FAKE_SHOW_FAIL='1')
+    code, out = run(repo, '--base', base, '--head', head, env=genv)
+    ok('git show failing: non-zero exit, no JSON', code != 0 and isinstance(out, str) and 'git show' in out, (code, str(out)[:200]))
+
+    # gitleaks: exit 1 is findings only with a report; without one it is a failure.
+    lkdir = os.path.join(T, 'leakbin')
+    tool(lkdir, 'gitleaks', FAKE_GITLEAKS)
+    lenv = dict(env, PATH=lkdir + os.pathsep + env['PATH'])
+    code, out = run(repo, '--base', base, '--head', head, env=dict(lenv, FAKE_GITLEAKS='leak'))
+    ok('gitleaks exit 1 with a report: ran, hit kept', out['tools'].get('gitleaks') == 'ran' and found(out, 'fake-rule', 'leak.txt', 3), out['tools'])
+    code, out = run(repo, '--base', base, '--head', head, env=dict(lenv, FAKE_GITLEAKS='error'))
+    ok('gitleaks exit 1 without a report: failed', out['tools'].get('gitleaks', '').startswith('failed'), out['tools'])
+
+    # bun audit: committed mode audits head's package.json, and non-JSON output is a failure.
+    write(repo, {'package.json': '{"dependencies": {"evil": "1.0.0"}}\n'})
+    phead = commit(repo, 'deps')
+    write(repo, {'package.json': '{"dependencies": {}}\n'})  # an uncommitted fix must not hide head's advisory
+    bundir = os.path.join(T, 'bunbin')
+    tool(bundir, 'bun', FAKE_BUN)
+    benv = dict(env, PATH=bundir + os.pathsep + env['PATH'])
+    code, out = run(repo, '--base', head, '--head', phead, '--online', env=benv)
+    ok("bun audit: committed mode audits head's package.json", out['tools'].get('bun audit') == 'ran' and found(out, 'high', 'bun.lock'), (out['tools'], out['hits']))
+    code, out = run(repo, '--base', head, '--head', phead, '--online', env=dict(benv, FAKE_BUN_GARBAGE='1'))
+    ok('bun audit: non-JSON output is failed', out['tools'].get('bun audit', '').startswith('failed: output was not JSON'), out['tools'])
+    g(repo, 'checkout', '-q', '--', '.')
+
+    # A submodule (gitlink) has no blob: read as empty, not a failure.
+    g(repo, 'update-index', '--add', '--cacheinfo', '160000,' + '1' * 40 + ',mod.sh')
+    g(repo, 'commit', '-q', '-m', 'gitlink')
+    code, out = run(repo, '--base', phead, '--head', g(repo, 'rev-parse', 'HEAD'), env=env)
+    ok('gitlink: read as empty, scan completes', code == 0 and isinstance(out, dict) and out['tools'].get('shellcheck') == 'ran', (code, str(out)[:300]))
 
     shutil.rmtree(T, ignore_errors=True)
     print(f'\n{len(fails)} failed' if fails else '\nall passed')

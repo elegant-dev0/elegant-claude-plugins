@@ -81,8 +81,14 @@ def main():
     def read(p):  # the file as the scan sees it: on disk with --working-tree, else head's blob
         if wt:
             return open(p, errors='ignore').read()
-        code, out, _ = sh(['git', 'show', f'{head}:{p}'])
-        return out if code == 0 else ''  # a submodule (gitlink) has no blob to read
+        code, out, err = sh(['git', 'show', f'{head}:{p}'])
+        if code == 0:
+            return out
+        # Only a path with no blob at head reads as empty: absent there, or a submodule (gitlink).
+        entry = git('ls-tree', '-z', head, '--', p).split('\0')[0]
+        if not entry or entry.split(' ', 2)[1:2] == ['commit']:
+            return ''
+        sys.exit(f'scan.py: git show {head}:{p} failed (exit {code}): {err.strip()[:300]}')
 
     def new_lines(p):  # (line, text) the change added; an untracked file is added whole
         return list(enumerate(read(p).splitlines(), 1)) if p in untracked else added_lines(base, head, wt, p)
@@ -104,12 +110,18 @@ def main():
     if shutil.which('gitleaks'):
         code, out, err = sh(['gitleaks', 'git', '--no-banner', '--report-format', 'json', '--report-path', '/dev/stdout',
                            '--log-opts', f'{base}..{head}', '.'], timeout=300)
-        ran('gitleaks', code, err)
         try:
-            for f in json.loads(out or '[]'):
-                hit('gitleaks', f.get('RuleID'), f.get('File'), f.get('StartLine'), 'possible secret (gitleaks)', 'Critical')
+            leaks = json.loads(out or '[]')
         except ValueError:
+            leaks = None
+        if not isinstance(leaks, list):
             tools['gitleaks'] = f'failed: output was not JSON: {(err or out).strip()[:120]}'
+        elif code == 0 or (code == 1 and leaks):  # exit 1 is also gitleaks' error exit: it means leaks only with a report
+            tools['gitleaks'] = 'ran'
+            for f in leaks:
+                hit('gitleaks', f.get('RuleID'), f.get('File'), f.get('StartLine'), 'possible secret (gitleaks)', 'Critical')
+        else:
+            ran('gitleaks', code, err, ok=(0,))
     else:
         tools['gitleaks'] = 'missing: built-in patterns used'
     for p in files:
@@ -226,7 +238,10 @@ def main():
                     hit('deps', 'unpinned-or-remote-dependency', p, n, f'{dm.group(1)}: "{v}"', 'Minor')
     lock_changed = any(re.search(r'(^|/)(bun\.lockb?|package\.json)$', p) for p in changed)
     if lock_changed and online:
-        code, out, err = sh(['bun', 'audit', '--json', '--audit-level=moderate'], timeout=180)
+        # Committed mode audits head's manifests and lockfile, not local edits (bun.lockb is binary: not copied).
+        manifests = [] if wt else [p for p in git('ls-tree', '-r', '-z', '--name-only', head).split('\0')
+                                   if re.search(r'(^|/)package\.json$|^bun\.lock$', p)]
+        code, out, err = sh(['bun', 'audit', '--json', '--audit-level=moderate'], cwd=snapshot(manifests), timeout=180)
         tools['bun audit'] = 'ran' if code in (0, 1) else f'failed: {(err or out)[:120]}'
         try:
             data = json.loads(out or '{}')
@@ -235,7 +250,7 @@ def main():
                     hit('bun audit', adv.get('severity', 'advisory'), 'bun.lock', 1, f"{pkg}: {adv.get('title', '')} ({adv.get('url', '')})",
                         'Major' if adv.get('severity') in ('high', 'critical') else 'Minor')
         except ValueError:
-            pass
+            tools['bun audit'] = f'failed: output was not JSON: {(err or out).strip()[:120]}'
     elif lock_changed:
         tools['bun audit'] = 'skipped: offline'
 

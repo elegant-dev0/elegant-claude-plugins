@@ -4,7 +4,8 @@
 Usage: scope.py [--mode auto|full|push|spec] [--base REF] [--offline] [--commits-only] [FILE ...]
 
 Prints literal SHAs, the files to review (generated files marked), the change size,
-the state file path, and, when an earlier review exists, the increment since it.
+the state file path, and, when an earlier review exists, the increment since it. An earlier review that read
+uncommitted edits or only named files is no baseline (`noBaseline` says why). `named` echoes the FILE filter.
 Read-only, except `git fetch` of the base branch (skipped with --offline).
 """
 import json, os, re, subprocess, sys
@@ -150,8 +151,14 @@ def main():
         except (OSError, ValueError):
             state = None
 
-    increment = None
-    if state and state.get('lastReviewed'):
+    increment, no_baseline = None, None
+    if state and state.get('lastReviewed') and state.get('scope') == 'working-tree' and state.get('modified'):
+        no_baseline = (f'the last review, at {str(state["lastReviewed"])[:7]}, read uncommitted edits to tracked files, '
+                       'so it does not stand for that commit: reviewing in full')
+    elif state and state.get('lastReviewed') and state.get('named'):
+        no_baseline = (f'the last review, at {str(state["lastReviewed"])[:7]}, covered only named files, '
+                       'so it does not stand for that commit: reviewing in full')
+    if state and state.get('lastReviewed') and not no_baseline:
         last, last_base = state['lastReviewed'], state.get('base') or base
         known = git('cat-file', '-e', f'{last}^{{commit}}', check=False) is not None
         if known:
@@ -185,7 +192,7 @@ def main():
         'size': {'lines': lines, 'class': size}, 'signals': signals, 'files': files,
         'commits': (git('log', '--format=%h %s', f'{base}..{head}', check=False) or '').splitlines(),
         'stateFile': state_file, 'stateDir': state_dir, 'reportFile': os.path.join(state_dir, f'{key}-{head[:8]}.md'),
-        'state': state, 'increment': increment,
+        'state': state, 'increment': increment, 'noBaseline': no_baseline, 'named': named,
         'skillVersion': open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'VERSION')).read().strip(),
     }, indent=1))
 

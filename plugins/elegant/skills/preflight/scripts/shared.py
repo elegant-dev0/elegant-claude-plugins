@@ -79,13 +79,16 @@ def push(d, mine):
     ok, ahead = git(d, 'rev-list', '--count', '@{u}..HEAD')
     if ok and ahead == '0':
         return {'pushed': False}
-    if ok:
-        folder = os.path.relpath(mine, d).replace(os.sep, '/') + '/'
-        _, names = git(d, 'log', '--format=', '--name-only', '@{u}..HEAD')
-        others = sorted({n for n in names.splitlines() if n and not n.startswith(folder)})
-        if others:
-            return {'pushed': False, 'error': 'the profile clone has unpushed commits that change ' + ', '.join(others[:5])
-                    + ': push those through a PR, then the results go with the next sync'}
+    # What a push would change: the tree from where HEAD left the upstream to HEAD. A tree diff, not a commit log, so an
+    # edit made while resolving a merge counts, and with renames off a file moved into the folder shows where it came from.
+    ok2, names = git(d, 'diff', '--name-only', '--no-renames', '@{u}...HEAD')
+    if not (ok and ok2):
+        return {'pushed': False, 'error': f'could not tell what a push would send: {names if not ok2 else ahead}'}
+    folder = os.path.relpath(mine, d).replace(os.sep, '/') + '/'
+    others = sorted({n for n in names.splitlines() if n and not n.startswith(folder)})
+    if others:
+        return {'pushed': False, 'error': 'the profile clone has unpushed commits that change ' + ', '.join(others[:5])
+                + ': push those through a PR, then the results go with the next sync'}
     ok, msg = git(d, 'pull', '--rebase', '--autostash', '-q')
     if not ok:
         git(d, 'rebase', '--abort')

@@ -11,8 +11,9 @@ hook input on stdin and the review's state file, <git common dir>/preflight/<bra
 every run. The command runs (exit 0) when that file's `lastReviewed` is the commit the PR would propose or the
 push would send, and the review was of that commit (a `working-tree` review that read uncommitted edits to tracked
 files does not count; untracked files alone are fine, since they are never pushed). Otherwise it is blocked (exit 2), and stderr tells the session why. To find an open PR it runs
-`gh pr list`. `gh pr create --head` is checked at origin's copy of the branch (what the PR proposes), and a head
-in another owner's fork is held.
+`gh pr list`. `gh pr create --head` is checked at the branch as origin has it now (`git ls-remote`; held when that
+cannot be read), and a head in another owner's fork is held. A push to a remote with several gated push URLs is
+checked against each. A review limited to named files does not count.
 A command that runs `git commit` (or another command that moves the branch) before the push or PR in the same
 call is held when the gate would matter: the gate cannot see the commit it will send.
 
@@ -25,8 +26,8 @@ and backticks inside double quotes, which run.
 
 Limits: the command is read best-effort. A `gh pr create` or `git push` inside `bash -c`, `eval`, an alias
 or a script, a PR opened through `gh api`, a `cd` into a shell variable, `$( )` inside an unquoted heredoc body,
-and the scope of a `cd` inside `( )` are not followed. `git push --all`, `--mirror` and the matching refspec `:` are
-checked for the current branch only; `remote.<name>.push` refspecs and `push.default=matching` are not read, and
+and the scope of a `cd` inside `( )` are not followed. `git push --all` and `--mirror` are
+checked for the current branch only, and the matching refspec `:` is held; `remote.<name>.push` refspecs and `push.default=matching` are not read, and
 wildcard refspecs are not checked. A refspec written as a shell variable is held: write the branch out.
 """
 import json
@@ -65,6 +66,16 @@ def budget(cap):
     if left < 1:
         raise TimeoutError('the gate ran out of time before the hook timeout')
     return min(cap, left)
+
+
+def prof_git(root, *args):
+    """profile.py's git, held to the same deadline: profile.detect() runs it, and a stall there must block, not
+    outlast the hook's timeout."""
+    r = subprocess.run(['git', '-C', root, *args], capture_output=True, text=True, timeout=budget(10))
+    return r.stdout.strip() if r.returncode == 0 else ''
+
+
+prof.git = prof_git
 
 
 def mask_literals(cmd):
@@ -154,6 +165,9 @@ def last_reviewed(common, key):
             state = json.load(f)
     except (OSError, ValueError) as e:
         return None, f'; its state file could not be read ({e})'
+    if state.get('named'):  # it read only the files it was given
+        return None, (f'; its last review, at {str(state.get("lastReviewed"))[:7]}, covered only named files '
+                      f'({", ".join(map(str, state["named"]))[:120]}), not the whole commit. Run a full review, with no FILE arguments')
     if state.get('scope') == 'working-tree' and state.get('modified'):  # it read edits the commit does not hold
         return None, (f'; its last review, at {str(state.get("lastReviewed"))[:7]}, read uncommitted edits to tracked files, '
                       'which do not count for a commit. Commit them and review again, or review with --commits-only')
@@ -221,11 +235,15 @@ def check(cmd, masked, m, cwd):
     if owner and owner.lower() != (named.github or '').split('/')[0].lower():
         block(f'the PR head is in {owner}\'s fork, which the review gate cannot read. ' + SKIP_HINT)
     if branch:
-        # gh does not push with --head: the PR proposes the remote branch, so origin's copy comes first.
-        commit = (git(root, 'rev-parse', '--verify', '--quiet', f'refs/remotes/origin/{branch}^{{commit}}')
-                  or git(root, 'rev-parse', '--verify', '--quiet', f'refs/heads/{branch}^{{commit}}'))
+        # gh does not push with --head: the PR proposes the branch as origin has it now, not a local tracking ref.
+        r = subprocess.run(['git', '-C', root, 'ls-remote', 'origin', f'refs/heads/{branch}'], capture_output=True,
+                           text=True, timeout=budget(15), env=dict(os.environ, GIT_TERMINAL_PROMPT='0'))
+        if r.returncode != 0:
+            block(f'the review gate could not read branch {branch} on origin ({(r.stderr or "").strip()[:200]}), '
+                  'so it cannot tell which commit the PR would propose. ' + SKIP_HINT)
+        commit = (r.stdout.split() or [None])[0]
         if not commit:
-            block(f'the review gate cannot find branch {branch} in {root}. ' + SKIP_HINT)
+            block(f'the review gate cannot find branch {branch} on origin. Push it first. ' + SKIP_HINT)
     else:
         branch = git(root, 'symbolic-ref', '--quiet', '--short', 'HEAD')
         commit = git(root, 'rev-parse', 'HEAD')
@@ -311,13 +329,13 @@ def check_push(cmd, masked, m, cwd):
                                    git(root, 'config', 'remote.pushDefault'),
                                    (current and git(root, 'config', f'branch.{current}.remote'))) if r), 'origin')
     origin = git(root, 'remote', 'get-url', '--push', 'origin')
-    target = None
+    targets = {}  # every gated repo the push reaches: a remote can have several push URLs
     for url in (git(root, 'remote', 'get-url', '--push', '--all', remote) or remote).splitlines():  # where git sends it
         slug = prof.slug_of(url)
         target = prof.by_slug(slug) if slug else (prof.detect(root) if url == origin else None)
         if prof.gated(target) and target.github:
-            break
-    if not prof.gated(target) or not target.github:
+            targets.setdefault(target.github.lower(), target)
+    if not targets:
         return
 
     # What is pushed: (state key, commit, remote branch) for each refspec.
@@ -333,8 +351,9 @@ def check_push(cmd, masked, m, cwd):
         items.append((current, git(root, 'rev-parse', 'HEAD'), dst))
     for r in refspecs:
         r = r.lstrip('+')
-        if r == ':' and current:  # matching branches: checked for the current one, like --all
-            r = 'HEAD'
+        if r == ':':  # matching: every branch that exists on both sides, which the gate cannot list
+            block('`:` pushes every branch that also exists on the remote, and the review gate checks one branch '
+                  'at a time. Name the branch: `git push <remote> <branch>`. ' + PUSH_SKIP_HINT, what='pushing')
         if not r or r.startswith(':'):
             continue  # a delete
         src, _, dst = r.partition(':')
@@ -360,7 +379,7 @@ def check_push(cmd, masked, m, cwd):
 
     common = git(root, 'rev-parse', '--path-format=absolute', '--git-common-dir')
     verb = moved_before(masked, m)
-    for key_branch, commit, dst in items:
+    for target, (key_branch, commit, dst) in ((t, i) for t in targets.values() for i in items):
         pr = open_pr(target.github, dst)
         if pr and verb:
             block(f'{target.repo} {dst} has an open PR (#{pr.get("number")}), and this command runs `git {verb}` before '

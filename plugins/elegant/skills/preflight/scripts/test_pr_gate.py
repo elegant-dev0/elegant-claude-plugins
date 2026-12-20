@@ -12,11 +12,15 @@ PY = sys.executable
 os.environ['PREFLIGHT_PROFILES'] = os.path.join(os.path.dirname(HERE), 'profiles')  # bundled only: the example gates acme/*
 T = os.path.join(tempfile.mkdtemp(prefix='pr-gate-test-'), 'w')
 BIN = os.path.join(os.path.dirname(T), 'bin')
+ORIGIN = os.path.join(T, 'remotes', 'acme', 'web.git')  # a bare repo: what `git ls-remote origin` reads
 FAKE_GH = f'''#!{PY}
-import os, sys
+import json, os, sys
 if os.environ.get('FAKE_GH_FAIL'):
     sys.stderr.write('fake gh: offline\\n'); sys.exit(1)
 if sys.argv[1:3] == ['pr', 'list']:
+    by_repo = os.environ.get('FAKE_GH_PRS_BY_REPO')
+    if by_repo:
+        print(json.loads(by_repo).get(sys.argv[sys.argv.index('--repo') + 1], '[]')); sys.exit(0)
     print(os.environ.get('FAKE_GH_PRS', '[]')); sys.exit(0)
 sys.stderr.write('fake gh: unexpected call\\n'); sys.exit(1)
 '''
@@ -34,7 +38,7 @@ def setup():
     shutil.rmtree(T, ignore_errors=True)
     os.makedirs(T)
     app, other = os.path.join(T, 'app'), os.path.join(T, 'other')
-    for repo, origin in ((app, os.path.join(T, 'remotes', 'acme', 'web.git')),
+    for repo, origin in ((app, ORIGIN),
                          (other, 'https://github.com/someone/other.git')):
         os.makedirs(repo)
         g(repo, 'init', '-q', '-b', 'main')
@@ -43,6 +47,9 @@ def setup():
     g(app, 'checkout', '-q', '-b', 'claude/test-gate')
     g(app, 'commit', '-q', '--allow-empty', '-m', 'two')
     g(app, 'branch', 'claude/other-branch')
+    os.makedirs(ORIGIN)
+    g(ORIGIN, 'init', '-q', '--bare')
+    g(app, 'push', '-q', ORIGIN, 'main', 'claude/test-gate', 'claude/other-branch')
     os.makedirs(os.path.join(T, 'notgit'))
     os.makedirs(BIN, exist_ok=True)
     with open(os.path.join(BIN, 'gh'), 'w') as f:
@@ -72,6 +79,8 @@ def run(cwd, command, env=None, raw_input=None, prs=None):
         env.pop('FAKE_GH_FAIL', None)
         if prs == 'fail':
             env['FAKE_GH_FAIL'] = '1'
+        elif isinstance(prs, dict):
+            env['FAKE_GH_PRS_BY_REPO'] = json.dumps(prs)
         else:
             env['FAKE_GH_PRS'] = prs or '[]'
     r = subprocess.run([PY, GATE], input=inp, capture_output=True, text=True, env=env)
@@ -146,12 +155,26 @@ def main():
          prep=lambda: state(app, 'claude_other-branch', g(app, 'rev-parse', 'claude/other-branch')))
     case('--head checks origin\'s copy, not a reviewed local branch', 2, app, 'gh pr create --head claude/other-branch',
          f'at {prev[:7]}', prep=lambda: (state(app, 'claude_other-branch', g(app, 'rev-parse', 'claude/other-branch')),
-                                         g(app, 'update-ref', 'refs/remotes/origin/claude/other-branch', prev)))
+                                         g(app, 'push', '-qf', ORIGIN, f'{prev}:refs/heads/claude/other-branch')))
+    tip = g(app, 'rev-parse', 'claude/other-branch')
+    ahead = g(app, 'commit-tree', f'{tip}^{{tree}}', '-p', tip, '-m', 'three')
+    case('--head reads origin now, not a stale tracking ref', 2, app, 'gh pr create --head claude/other-branch',
+         f'at {ahead[:7]}', prep=lambda: (state(app, 'claude_other-branch', tip),
+                                          g(app, 'update-ref', 'refs/remotes/origin/claude/other-branch', tip),
+                                          g(app, 'push', '-qf', ORIGIN, f'{ahead}:refs/heads/claude/other-branch')))
+    case('--head: origin cannot be read, so it is held', 2, app, 'gh pr create --head claude/other-branch',
+         'could not read branch claude/other-branch on origin',
+         prep=lambda: g(app, 'remote', 'set-url', 'origin', os.path.join(T, 'remotes', 'acme', 'gone', 'web.git')))
     case('a review that read uncommitted edits does not count', 2, app, 'gh pr create --title x', 'uncommitted edits',
-         prep=lambda: (g(app, 'update-ref', '-d', 'refs/remotes/origin/claude/other-branch'),
+         prep=lambda: (g(app, 'remote', 'set-url', 'origin', ORIGIN),
+                       g(app, 'update-ref', '-d', 'refs/remotes/origin/claude/other-branch'),
                        state(app, key, raw=json.dumps({'lastReviewed': head, 'scope': 'working-tree', 'modified': ['a.ts']}))))
     case('a review that saw only untracked files counts', 0, app, 'gh pr create --title x',
          prep=lambda: state(app, key, raw=json.dumps({'lastReviewed': head, 'scope': 'working-tree', 'modified': []})))
+    case('a review limited to named files does not count', 2, app, 'gh pr create --title x', 'covered only named files',
+         prep=lambda: state(app, key, raw=json.dumps({'lastReviewed': head, 'scope': 'committed', 'named': ['lib/a.ts']})))
+    case('an empty named list counts', 0, app, 'gh pr create --title x',
+         prep=lambda: state(app, key, raw=json.dumps({'lastReviewed': head, 'scope': 'committed', 'named': []})))
     case('a committed review counts', 0, app, 'gh pr create --title x',
          prep=lambda: state(app, key, raw=json.dumps({'lastReviewed': head, 'scope': 'committed'})))
     case('commit then gh pr create in one call, reviewed head', 2, app, 'git commit -qam fix && gh pr create',
@@ -209,7 +232,13 @@ def main():
     case('push to a gated pushurl', 2, other, 'git push alt main', 'has an open PR',
          prep=lambda: (g(other, 'config', 'remote.alt.url', 'https://github.com/someone/alt.git'),
                        g(other, 'config', 'remote.alt.pushurl', 'https://github.com/acme/web.git')), prs=pr_at('f' * 40))
-    case('the matching refspec is not a delete', 2, app, 'git push origin :', 'has an open PR', prep=unreviewed, prs=pr_at(prev))
+    case('the matching refspec is held: name the branch', 2, app, 'git push origin :', 'Name the branch',
+         prep=unreviewed, prs='fail')
+    case('every gated push URL is checked, not just the first', 2, other, 'git push both main', 'acme-api main has an open PR',
+         prep=lambda: (g(other, 'config', 'remote.both.url', 'https://github.com/acme/web.git'),
+                       g(other, 'config', '--add', 'remote.both.pushurl', 'https://github.com/acme/web.git'),
+                       g(other, 'config', '--add', 'remote.both.pushurl', 'https://github.com/acme/api.git')),
+         prs={'acme/api': pr_at('f' * 40)})
     case('a refspec in a shell variable is held', 2, app, 'b=claude/test-gate; git push origin "$b"', 'cannot tell which branch',
          prep=unreviewed, prs=pr_at(prev))
     case('an explicit refs/heads source beside a same-named tag', 2, app,
@@ -236,10 +265,37 @@ def main():
     try:
         mod.git(app, 'status')
         ok = False
-    except Exception:  # any exception: main() turns it into a block
+    except TimeoutError:  # what budget() raises; main() turns it into a block
         ok = True
+    except Exception:
+        ok = False
     failed += not ok
     print(f"{'PASS' if ok else 'FAIL'}  out of time raises before the hook timeout")
+
+    # A stall inside profile.detect() (its own git call) is held to the deadline, so it blocks rather than outlasting
+    # the hook's timeout. The fake git stalls on `remote get-url origin`, which only detect() runs.
+    stall = os.path.join(os.path.dirname(T), 'stallbin')
+    os.makedirs(stall, exist_ok=True)
+    with open(os.path.join(stall, 'git'), 'w') as f:
+        f.write(f'#!{PY}\nimport os, sys, time\nif "get-url" in sys.argv and "--push" not in sys.argv:\n    time.sleep(8)\n'
+                f'os.execv({shutil.which("git")!r}, ["git"] + sys.argv[1:])\n')
+    os.chmod(os.path.join(stall, 'git'), 0o755)
+    old_path = os.environ['PATH']
+    os.environ['PATH'] = stall + os.pathsep + old_path
+    mod.DEADLINE = time.monotonic() + 2
+    cmd = 'gh pr create --title x'
+    t0 = time.monotonic()
+    try:
+        mod.check(cmd, cmd, mod.GH.search(cmd), app)
+        ok = False
+    except subprocess.TimeoutExpired:
+        ok = time.monotonic() - t0 < 6
+    except (Exception, SystemExit):  # block() exits: detect() returned instead of timing out
+        ok = False
+    finally:
+        os.environ['PATH'] = old_path
+    failed += not ok
+    print(f"{'PASS' if ok else 'FAIL'}  a stall in profile.detect() times out under the deadline")
 
     # Detached HEAD and a worktree share the same state folder (git common dir).
     g(app, 'checkout', '-q', '--detach')
@@ -262,7 +318,7 @@ def main():
     print(f"{'PASS' if ok else 'FAIL'}  worktree reads the shared state: exit {got}" + ('' if ok else f': {out[:200]}'))
 
     shutil.rmtree(os.path.dirname(T), ignore_errors=True)
-    print(f'\n{len(cases) + 4 - failed} passed, {failed} failed')
+    print(f'\n{len(cases) + 5 - failed} passed, {failed} failed')
     sys.exit(1 if failed else 0)
 
 

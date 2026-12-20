@@ -131,6 +131,44 @@ def main():
          len(os.listdir(os.path.join(dave, 'results', 'dave', 'app'))) == 2),
     ]
 
+    def blocked(who, prepare):
+        """Clone as who, let prepare(clone) make unpushed commits, publish, and return the result and whether the remote moved."""
+        d = os.path.join(T, who, 'profiles', 'team')
+        sh('git', 'clone', '-q', remote, d)
+        prepare(d)
+        os.environ['PREFLIGHT_PROFILES'] = os.path.join(T, who, 'profiles')
+        os.environ['PREFLIGHT_LOGIN'] = who
+        start = remote_log()
+        return shared.publish({'runs': {'app:w': run(who, 'w')}})['team'], remote_log() != start
+
+    def merge_edit(d):  # two results-only branches, and a merge whose resolution also edits checks.md
+        os.makedirs(os.path.join(d, 'results', 'erin'))
+        git(d, 'checkout', '-qb', 'side')
+        with open(os.path.join(d, 'results', 'erin', 'a.json'), 'w') as f:
+            f.write('{}\n')
+        git(d, 'add', '-A'); git(d, 'commit', '-qm', 'side')
+        git(d, 'checkout', '-q', 'main')
+        os.makedirs(os.path.join(d, 'results', 'erin'), exist_ok=True)
+        with open(os.path.join(d, 'results', 'erin', 'b.json'), 'w') as f:
+            f.write('{}\n')
+        git(d, 'add', '-A'); git(d, 'commit', '-qm', 'main side')
+        git(d, 'merge', '-q', '--no-ff', '--no-commit', 'side')
+        with open(os.path.join(d, 'checks.md'), 'a') as f:
+            f.write('- a rule slipped into a merge\n')
+        git(d, 'add', '-A'); git(d, 'commit', '-qm', 'merge')
+
+    def rename_in(d):  # checks.md moved into this reviewer's results folder
+        os.makedirs(os.path.join(d, 'results', 'fred'))
+        git(d, 'mv', 'checks.md', 'results/fred/checks.md'); git(d, 'commit', '-qm', 'move')
+    merged, moved_m = blocked('erin', merge_edit)
+    renamed, moved_r = blocked('fred', rename_in)
+    checks += [
+        ('an edit made inside a merge commit stops the push', merged.get('pushed') is False
+         and 'checks.md' in merged.get('error', '') and not moved_m),
+        ('a file renamed into the results folder stops the push, naming where it came from', renamed.get('pushed') is False
+         and 'checks.md' in renamed.get('error', '').split('change ', 1)[-1] and not moved_r),
+    ]
+
     real_login = shared.login
     shared.login = lambda: (_ for _ in ()).throw(AssertionError('gh was called'))
     os.environ['PREFLIGHT_PROFILES'] = os.path.join(os.path.dirname(HERE), 'profiles')  # bundled: nothing shares
