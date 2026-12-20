@@ -115,6 +115,22 @@ def main():
     checks.append(('a push that fails is reported, and the commit waits', out.get('pushed') is False and 'error' in out
                    and git(broken, 'log', '--format=%s', '-1') == 'Review results from carol'))
 
+    dave = os.path.join(T, 'dave', 'profiles', 'team')
+    sh('git', 'clone', '-q', remote, dave)
+    with open(os.path.join(dave, 'checks.md'), 'a') as f:
+        f.write('- a rule dave committed but has not opened a PR for\n')
+    git(dave, 'commit', '-qam', 'unreviewed rule')
+    os.environ['PREFLIGHT_PROFILES'] = os.path.join(T, 'dave', 'profiles')
+    os.environ['PREFLIGHT_LOGIN'] = 'dave'
+    before = remote_log()
+    held = shared.publish({'runs': {'app:feat+x': run('dave', 'feat+x'), 'app:feat_x': run('dave', 'feat_x')}})['team']
+    checks += [
+        ('an unpushed commit outside the results folder stops the push', held.get('pushed') is False
+         and 'checks.md' in held.get('error', '') and remote_log() == before and 'dave committed' not in git(remote, 'show', 'main:checks.md')),
+        ('two branches whose file names would clash keep two files',
+         len(os.listdir(os.path.join(dave, 'results', 'dave', 'app'))) == 2),
+    ]
+
     real_login = shared.login
     shared.login = lambda: (_ for _ in ()).throw(AssertionError('gh was called'))
     os.environ['PREFLIGHT_PROFILES'] = os.path.join(os.path.dirname(HERE), 'profiles')  # bundled: nothing shares

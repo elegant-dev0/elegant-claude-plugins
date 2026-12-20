@@ -15,7 +15,7 @@ A profile is a folder <profiles>/<name>/:
 A repo with no profile gets the defaults: guidance from its own rules files (AGENTS.md, CLAUDE.md, CONTRIBUTING, other tools' rules),
 generated files from lockfiles and .gitattributes, no sibling repos, and no PR gate.
 """
-import fnmatch, glob, json, os, re, subprocess
+import glob, json, os, re, subprocess
 from collections import namedtuple
 
 SKILL_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -67,6 +67,9 @@ def load_all():
                     p = json.load(fh)
             except (OSError, ValueError):
                 continue  # a broken profile is skipped, not fatal: the review falls back to the defaults
+            if not isinstance(p, dict) or not isinstance(p.get('repos', {}), dict) \
+                    or not all(isinstance(r, dict) for r in p.get('repos', {}).values()):
+                continue  # valid JSON of the wrong shape is broken too
             if p.get('name') in names:
                 continue
             names.add(p.get('name'))
@@ -76,15 +79,17 @@ def load_all():
 
 
 def detect(root):
-    """The profile and repo entry for the checkout at root, matched by GitHub slug, then by name."""
+    """The profile and repo entry for the checkout at root, matched by GitHub slug in any profile, then by name."""
     origin = git(root, 'remote', 'get-url', 'origin')
     slug = slug_of(origin)
     from_origin = re.sub(r'\.git$', '', origin.rstrip('/').rsplit('/', 1)[-1]) if origin else ''
     folder = os.path.basename(os.path.abspath(root))
-    for p in load_all():
+    profiles = load_all()
+    for p in profiles:
         for name, r in p.get('repos', {}).items():
             if slug and (r.get('github') or '').lower() == slug.lower():
                 return Match(p, name, r, slug)
+    for p in profiles:
         for name, r in p.get('repos', {}).items():
             if from_origin in (name, r.get('folder')) or (not slug and folder in (name, r.get('folder'))):
                 return Match(p, name, r, slug or r.get('github'))
@@ -103,6 +108,30 @@ def gated(match):
     return bool(match and match.profile and match.profile.get('gate'))
 
 
+def attr_rx(pat):
+    """A .gitattributes path pattern as git matches it: with no slash it matches a name at any depth,
+    with one it is anchored at the root; * and ? stay inside one folder, ** spans folders.
+    Later lines that unset the attribute are not followed."""
+    anchored = '/' in pat.rstrip('/')
+    pat, out, i = pat.lstrip('/'), '', 0
+    while i < len(pat):
+        if pat.startswith('**/', i):
+            out, i = out + '(?:.*/)?', i + 3
+        elif pat.startswith('**', i):
+            out, i = out + '.*', i + 2
+        elif pat[i] == '*':
+            out, i = out + '[^/]*', i + 1
+        elif pat[i] == '?':
+            out, i = out + '[^/]', i + 1
+        elif pat[i] == '[' and pat.find(']', i + 2) > i:
+            j = pat.find(']', i + 2)
+            body = pat[i + 1:j]
+            out, i = out + '[' + ('^' + body[1:] if body[:1] == '!' else body).replace('\\', '\\\\') + ']', j + 1
+        else:
+            out, i = out + re.escape(pat[i]), i + 1
+    return ('^' if anchored else '(^|/)') + out + '$'
+
+
 def generated_regexes(match, root=None):
     pats = DEFAULT_GENERATED + list(match.entry.get('generated', []))
     if root:  # .gitattributes: path linguist-generated
@@ -111,7 +140,7 @@ def generated_regexes(match, root=None):
                 for line in f:
                     parts = line.split()
                     if len(parts) > 1 and any(a in ('linguist-generated', 'linguist-generated=true') for a in parts[1:]):
-                        pats.append(fnmatch.translate(parts[0].lstrip('/')).replace(r'\Z', '$'))
+                        pats.append(attr_rx(parts[0]))
         except OSError:
             pass
     return [re.compile(p) for p in pats]
@@ -136,7 +165,8 @@ def siblings(root, match):
             continue
         for folder in dict.fromkeys((r.get('folder', name), name)):
             path = os.path.join(parent, folder)
-            if os.path.abspath(path) != os.path.abspath(root) and os.path.isdir(os.path.join(path, '.git')):
+            # .git is a folder in a clone and a file in a linked worktree.
+            if os.path.abspath(path) != os.path.abspath(root) and os.path.exists(os.path.join(path, '.git')):
                 out.append(path)
                 break
     return out

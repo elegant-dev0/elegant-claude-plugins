@@ -21,7 +21,7 @@ PREFLIGHT_REPOS (paths joined by the OS path separator) replaces the repo discov
 In a profile with "sharedResults": true (shared.py), sync and settle also push this reviewer's runs
 to the profile's repo, and report, run in one of its repos, covers everyone's runs unless --mine.
 """
-import datetime, glob, json, os, re, subprocess, sys
+import datetime, glob, hashlib, json, os, re, subprocess, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -67,8 +67,14 @@ def load():
     return {'version': 1, 'runs': {}, 'notes': []}
 
 
-def save(led):
+def save(led, base=None):
+    """Write the ledger. With `base`, the ledger as this command loaded it, what another command saved meanwhile is
+    kept: a run this command left as it loaded it takes the file's copy, and the file's notes come first."""
     os.makedirs(os.path.dirname(LEDGER), exist_ok=True)
+    if base is not None:
+        disk = load()
+        runs = {**disk['runs'], **{k: r for k, r in led['runs'].items() if r != base['runs'].get(k)}}
+        led.update(disk, runs=runs, notes=disk['notes'] + [n for n in led['notes'] if n not in base['notes']])
     tmp = f'{LEDGER}.{os.getpid()}.tmp'
     with open(tmp, 'w') as f:
         json.dump(led, f, indent=1)
@@ -126,7 +132,13 @@ def sync(led):
             except (OSError, ValueError):
                 continue
             stem = os.path.basename(sf)[:-5]
-            run = led['runs'].setdefault(f'{repo}:{stem}', {'repo': repo, 'findings': {}})
+            key = f'{repo}:{stem}'
+            other = led['runs'].get(key, {})
+            same_slug = bool(match.github) and (other.get('github') or '').lower() == match.github.lower()
+            if other.get('stateFile') not in (None, sf) and not same_slug:
+                # another repository with the same name and branch: never mix their findings, or publish one's as the other's
+                key += '@' + (match.github or hashlib.sha1(sf.encode()).hexdigest()[:8])
+            run = led['runs'].setdefault(key, {'repo': repo, 'findings': {}})
             scope = data.get('scope')
             run.update({k: v for k, v in {
                 'stateFile': sf, 'repoRoot': path, 'github': match.github or run.get('github'), 'branch': data.get('branch') or run.get('branch') or guess_branch(stem),
@@ -139,15 +151,22 @@ def sync(led):
             for i, f in enumerate(data.get('findings') or []):
                 fid = f.get('fingerprint') or f"{f.get('id') or i}:{(f.get('claim') or '')[:40]}"
                 old = run['findings'].get(fid, {})
-                run['findings'][fid] = {**old, **{k: f.get(k) for k in (
+                new = run['findings'][fid] = {**old, **{k: f.get(k) for k in (
                     'id', 'fingerprint', 'claim', 'severity', 'category', 'finders', 'sites', 'threadId', 'statusNote')},
                     'status': STATUS.get(str(f.get('status')).lower(), 'open')}
+                if 'outcome' in new:  # settled already: a status changed since must not leave the old outcome
+                    new['outcome'] = outcome_of(new)
             # lastReviewed moves on with each review, so keep every commit it has named
             past = run.setdefault('reviewed', [])
             if data.get('lastReviewed') and data['lastReviewed'] not in [p['commit'] for p in past]:
                 past.append({'commit': data['lastReviewed'], 'at': data.get('reviewedAt'), 'scope': scope})
             seen += 1
     return seen
+
+
+def outcome_of(f):
+    """A status set in the state wins; an open one takes what its thread showed."""
+    return f['status'] if f['status'] != 'open' else f.get('thread', 'open')
 
 
 def thread_outcome(t):
@@ -224,14 +243,15 @@ def file_at(root, commit, path, later=None):
     return [ln.strip() for ln in r.stdout.split('\n')] if r.returncode == 0 else []
 
 
-def already_read(root, t, reviewed, read=file_at):
+def already_read(root, t, reviewed, read=file_at, complete=True):
     """Had a review read the lines this thread is about before it was raised? None when that can't be told,
     'later' when it may be told on another try (a commit that couldn't be fetched, a failed gh call).
 
     It compares text, not history, so a rebase between the two doesn't matter. The lines are widened until
     they say enough to recognize ("}" doesn't) and appear only once in the file, so a new copy of a line
     the file already had is not taken for the old one. Only a review dated before the thread counts, and
-    False needs one: a review of uncommitted work read lines its commit lacks, so it can't say False."""
+    False needs one: a review of uncommitted work read lines its commit lacks, so it can't say False.
+    complete=False, when the posted reviews couldn't be looked up: the recorded ones can still say True, nothing else."""
     on, raised = t.get('raisedOn') or {}, when(((t.get('comments') or [{}])[0]).get('at'))
     if not root or not os.path.isdir(root) or not raised or not on.get('commit') or not on.get('end') or on.get('side') == 'LEFT':
         return None
@@ -260,7 +280,7 @@ def already_read(root, t, reviewed, read=file_at):
             unknown = True
         else:
             checked = True
-    return 'later' if later else None if unknown or not checked else False
+    return 'later' if later or not complete else None if unknown or not checked else False
 
 
 def is_miss(t):
@@ -303,8 +323,8 @@ def settle(led, include_open=False, pr_fn=gh_pr, threads_fn=None, reviews_fn=pos
             t = ours.get(f.get('fingerprint')) or next((x for x in mine if x['id'] == f.get('threadId')), None)
             if t:
                 f['thread'] = thread_outcome(t)
-            f['outcome'] = f['status'] if f['status'] != 'open' else f.get('thread', 'open')
-        others, reviewed = [], False
+            f['outcome'] = outcome_of(f)
+        others, reviewed, complete = [], False, True
         tries = {(o.get('by'), o.get('path'), o.get('line'), o.get('title')): o.get('readTries', 0) for o in before.get('others', [])}
         for t in threads:
             if t in mine:
@@ -316,9 +336,9 @@ def settle(led, include_open=False, pr_fn=gh_pr, threads_fn=None, reviews_fn=pos
             if is_miss(others[-1]):
                 if reviewed is False:
                     posted = reviews_fn(run['github'], pr['number'])
-                    reviewed = None if posted is None else (run.get('reviewed') or []) + posted
+                    reviewed, complete = (run.get('reviewed') or []) + (posted or []), posted is not None
                 o = others[-1]
-                seen = already_read(run.get('repoRoot'), t, reviewed)
+                seen = already_read(run.get('repoRoot'), t, reviewed, complete=complete)
                 if seen == 'later':
                     o['alreadyRead'], o['readTries'] = None, tries.get((o['by'], o['path'], o['line'], o['title']), 0) + 1
                 else:
@@ -403,9 +423,10 @@ def main():
     a = sys.argv[1:]
     cmd = a[0] if a else ''
     led = load()
+    base = json.loads(json.dumps(led))  # as loaded, so save keeps what another command wrote meanwhile
     if cmd in ('sync', 'settle'):
         n = sync(led) if cmd == 'sync' else settle(led, include_open='--include-open' in a)
-        save(led)
+        save(led, base)
         out = {'synced': n, 'ledger': LEDGER} if cmd == 'sync' else {'settled': n}
         pub = shared.publish(led)
         print(json.dumps({**out, **({'shared': pub} if pub else {})}))
@@ -425,7 +446,7 @@ def main():
             r['team'] = {'profile': p['name'], **({'warning': warning} if warning else {})}
         print(json.dumps(r, indent=1)) if '--json' in a else print_report(r)
     elif cmd == 'note' and len(a) > 1:
-        led['notes'].append({'at': now(), 'text': a[1]}); save(led); print('noted')
+        led['notes'].append({'at': now(), 'text': a[1]}); save(led, base); print('noted')
     else:
         raise SystemExit(__doc__)
 

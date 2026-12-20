@@ -121,8 +121,10 @@ def main():
     case('--repo another repo of a gated owner', 0, app, 'gh pr create -R acme/not-a-gated-repo')
     case('--head reviewed branch', 0, app, 'gh pr create --head claude/other-branch',
          prep=lambda: state(app, 'claude_other-branch', g(app, 'rev-parse', 'claude/other-branch')))
-    case('--head owner:branch form, unreviewed', 2, app, 'gh pr create -H someone:claude/other-branch', 'has not reviewed',
+    case('--head owner:branch form, unreviewed', 2, app, 'gh pr create -H acme:claude/other-branch', 'has not reviewed',
          prep=lambda: state(app, 'claude_other-branch'))
+    case('--head in another owner\'s fork is held', 2, app, 'gh pr create -H someone:claude/other-branch', 'someone\'s fork',
+         prep=lambda: state(app, 'claude_other-branch', g(app, 'rev-parse', 'claude/other-branch')))
     case('--head missing branch', 2, app, 'gh pr create --head nope/nope', 'cannot find branch')
     case('gh by absolute path', 2, app, '/opt/homebrew/bin/gh pr create --title x', 'has not reviewed')
     case('$( ) substitution', 2, app, 'url=$(gh pr create --title x)', 'has not reviewed')
@@ -142,6 +144,18 @@ def main():
     case('quoted cd target', 2, other, f'cd "{app}" && gh pr create', 'has not reviewed')
     case('quoted title with a semicolon', 0, app, 'gh pr create --title "a; b" --head claude/other-branch',
          prep=lambda: state(app, 'claude_other-branch', g(app, 'rev-parse', 'claude/other-branch')))
+    case('--head checks origin\'s copy, not a reviewed local branch', 2, app, 'gh pr create --head claude/other-branch',
+         f'at {prev[:7]}', prep=lambda: (state(app, 'claude_other-branch', g(app, 'rev-parse', 'claude/other-branch')),
+                                         g(app, 'update-ref', 'refs/remotes/origin/claude/other-branch', prev)))
+    case('a review that read uncommitted edits does not count', 2, app, 'gh pr create --title x', 'uncommitted edits',
+         prep=lambda: (g(app, 'update-ref', '-d', 'refs/remotes/origin/claude/other-branch'),
+                       state(app, key, raw=json.dumps({'lastReviewed': head, 'scope': 'working-tree', 'modified': ['a.ts']}))))
+    case('a review that saw only untracked files counts', 0, app, 'gh pr create --title x',
+         prep=lambda: state(app, key, raw=json.dumps({'lastReviewed': head, 'scope': 'working-tree', 'modified': []})))
+    case('a committed review counts', 0, app, 'gh pr create --title x',
+         prep=lambda: state(app, key, raw=json.dumps({'lastReviewed': head, 'scope': 'committed'})))
+    case('commit then gh pr create in one call, reviewed head', 2, app, 'git commit -qam fix && gh pr create',
+         'runs `git commit` before gh pr create', prep=lambda: state(app, key, head))
     case('bad hook input', 1, app, '', 'could not read the hook input', raw_input='not json')
     case('gate error fails closed', 2, app, 'gh pr create --title x', 'gate itself failed',
          env={'PATH': '/nonexistent', 'HOME': os.environ.get('HOME', ''), 'PREFLIGHT_PROFILES': os.environ['PREFLIGHT_PROFILES']})
@@ -181,8 +195,28 @@ def main():
     case('a fork\'s PR on the same branch name', 0, app, 'git push', prep=unreviewed, prs=pr_at(prev, cross=True))
     case('skip the push', 0, app, 'PREFLIGHT_SKIP=1 git push', 'gate skipped for this push', prep=unreviewed, prs=pr_at(prev))
     case('gh fails: the push is held', 2, app, 'git push', 'gate itself failed', prep=unreviewed, prs='fail')
+    reviewed = lambda: (unreviewed(), state(app, key, head, folder='preflight'))
+    # other's main can equal app's first commit (same tree, same second), so its PR head is a made-up sha.
+    case('commit then push in one call, reviewed head', 2, app, 'git add -A && git commit -qm fix && git push',
+         'runs `git commit` before the push', prep=reviewed, prs=pr_at(prev))
+    case('commit then push, no open PR', 0, app, 'git commit -qm fix && git push -u origin claude/test-gate', prep=reviewed)
+    case('git -c option before push', 2, app, 'git -c advice.pushUpdateRejected=false push origin HEAD', 'has an open PR',
+         prep=unreviewed, prs=pr_at(prev))
+    case('push --repo= names a gated remote', 2, other, 'git push --repo=pub', 'has an open PR',
+         prep=lambda: g(other, 'config', 'remote.pub.url', 'https://github.com/acme/web.git'), prs=pr_at('f' * 40))
+    case('push --repo names a gated remote', 2, other, 'git push --repo pub', 'has an open PR', prs=pr_at('f' * 40))
+    case('a positional remote wins over --repo', 0, other, 'git push --repo=pub origin main', prs='fail')
+    case('push to a gated pushurl', 2, other, 'git push alt main', 'has an open PR',
+         prep=lambda: (g(other, 'config', 'remote.alt.url', 'https://github.com/someone/alt.git'),
+                       g(other, 'config', 'remote.alt.pushurl', 'https://github.com/acme/web.git')), prs=pr_at('f' * 40))
+    case('the matching refspec is not a delete', 2, app, 'git push origin :', 'has an open PR', prep=unreviewed, prs=pr_at(prev))
+    case('a refspec in a shell variable is held', 2, app, 'b=claude/test-gate; git push origin "$b"', 'cannot tell which branch',
+         prep=unreviewed, prs=pr_at(prev))
+    case('an explicit refs/heads source beside a same-named tag', 2, app,
+         'git push origin refs/heads/claude/test-gate:refs/heads/claude/test-gate', 'has an open PR',
+         prep=lambda: (unreviewed(), g(app, 'tag', '-f', 'claude/test-gate')), prs=pr_at(prev))
     case('push and PR in one command, both unreviewed', 2, app, 'git push -u origin claude/test-gate && gh pr create',
-         'Not opening this PR yet', prep=unreviewed)
+         'Not opening this PR yet', prep=lambda: (unreviewed(), g(app, 'tag', '-d', 'claude/test-gate')))
 
     failed = 0
     for name, code, cwd, command, contains, prep, env, raw_input, prs in cases:
@@ -192,6 +226,20 @@ def main():
         ok = got == code and contains in out
         failed += not ok
         print(f"{'PASS' if ok else 'FAIL'}  {name}: exit {got}" + ('' if ok else f' (want {code} with {contains!r}): {out[:200]}'))
+
+    # Out of time before the hook timeout: the gate raises, and main() turns that into a block.
+    import importlib.util, time
+    spec = importlib.util.spec_from_file_location('pr_gate_under_test', GATE)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    mod.DEADLINE = time.monotonic()
+    try:
+        mod.git(app, 'status')
+        ok = False
+    except Exception:  # any exception: main() turns it into a block
+        ok = True
+    failed += not ok
+    print(f"{'PASS' if ok else 'FAIL'}  out of time raises before the hook timeout")
 
     # Detached HEAD and a worktree share the same state folder (git common dir).
     g(app, 'checkout', '-q', '--detach')
@@ -214,7 +262,7 @@ def main():
     print(f"{'PASS' if ok else 'FAIL'}  worktree reads the shared state: exit {got}" + ('' if ok else f': {out[:200]}'))
 
     shutil.rmtree(os.path.dirname(T), ignore_errors=True)
-    print(f'\n{len(cases) + 3 - failed} passed, {failed} failed')
+    print(f'\n{len(cases) + 4 - failed} passed, {failed} failed')
     sys.exit(1 if failed else 0)
 
 

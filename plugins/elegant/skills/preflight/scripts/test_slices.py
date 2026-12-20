@@ -103,6 +103,11 @@ def main():
                 + f'H{n - 1}-H{n} | not reached |\n')
     code, c = run(repo, 'check', '--out', out)
     ok('an empty or "not reached" verdict is not a verdict', c['missing'].get('1') == [f'H{i}' for i in (n - 2, n - 1, n)], c)
+    with open(os.path.join(out, 'walk1.md'), 'w') as f:
+        f.write('WALK\n' + ''.join(f'H{i} | a | b\n' for i in range(1, n - 1))
+                + f'H{n - 1} | attack | not reached: budget exhausted\n' + f'H{n} | attack | not reached by any caller, so safe\n')
+    code, c = run(repo, 'check', '--out', out)
+    ok('"not reached" with a reason is not a verdict either', c['missing'].get('1') == [f'H{n - 1}'], c)
     with open(os.path.join(out, 'walk1b.md'), 'w') as f:
         f.write(f'WALK\n[H{n - 2}] | a | b\nH{n - 1} | a | b\nH{n} | a | b\n')
     code, c = run(repo, 'check', '--out', out)

@@ -12,13 +12,7 @@
           },
           {
             "type": "command",
-            "if": "Bash(git push *)",
-            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/skills/preflight/scripts/pr_gate.py\"",
-            "timeout": 30
-          },
-          {
-            "type": "command",
-            "if": "Bash(git -C *)",
+            "if": "Bash(git *)",
             "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/skills/preflight/scripts/pr_gate.py\"",
             "timeout": 30
           }

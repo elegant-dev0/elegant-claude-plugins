@@ -106,7 +106,7 @@ General reviewers miss this most. In testing, two general review skills caught 1
    - Index the foreign key you started filtering on.
    - Constraint swaps are replay-safe, and an applied migration is never edited.
    - Checked-in schema dumps and generated database types are regenerated from the database, never hand-edited. The scanner flags some of this; verify it.
-2. **Tests that cannot fail.** Name the regression each new assertion catches, and reason through whether it would fail without the change. Report one you doubt as suspected; its verifier mutates a scratch copy (`git archive <head> | tar -x -C /tmp/preflight-probes/<name>`) and runs the test there.
+2. **Tests that cannot fail.** Name the regression each new assertion catches, and reason through whether it would fail without the change. Report one you doubt as suspected; its verifier mutates a scratch copy (`git archive <head> | tar -x -C /tmp/preflight-probes/<name>`, or the working-tree copy in SKILL.md's Probes when uncommitted work is in scope) and runs the test there.
    - Mocks honour their arguments. Fixtures reach the branch (slug ≠ UUID, no tied sort keys).
    - Build a fresh `Response` per call.
    - No negative assertion inside `waitFor`, no loops that run zero times, and no expected value that equals the CI default.

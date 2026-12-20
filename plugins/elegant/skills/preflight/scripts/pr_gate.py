@@ -5,21 +5,29 @@
 so that fix commits are reviewed too. Push mode reviews only what changed since the last review.
 A push of a branch with no open PR (the first push, before `gh pr create`) is not held. Other repos are never held.
 
-Wired by the elegant plugin's hooks/hooks.json as Bash hooks filtered by `"if": "Bash(gh pr create *)"`,
-`"Bash(git push *)"` and `"Bash(git -C *)"`. It reads the hook input on stdin and the review's state file,
-<git common dir>/preflight/<branch>.json, which Preflight saves on every run. The command
-runs (exit 0) when that file's `lastReviewed` is the commit the PR would propose or the push would send. Otherwise it is
-blocked (exit 2), and stderr tells the session why. To find an open PR it runs `gh pr list`.
+Wired by the elegant plugin's hooks/hooks.json as Bash hooks filtered by `"if": "Bash(gh pr create *)"` and
+`"Bash(git *)"` (any git command, so `git -c x=y push` reaches it too; the others pass in a few ms). It reads the
+hook input on stdin and the review's state file, <git common dir>/preflight/<branch>.json, which Preflight saves on
+every run. The command runs (exit 0) when that file's `lastReviewed` is the commit the PR would propose or the
+push would send, and the review was of that commit (a `working-tree` review that read uncommitted edits to tracked
+files does not count; untracked files alone are fine, since they are never pushed). Otherwise it is blocked (exit 2), and stderr tells the session why. To find an open PR it runs
+`gh pr list`. `gh pr create --head` is checked at origin's copy of the branch (what the PR proposes), and a head
+in another owner's fork is held.
+A command that runs `git commit` (or another command that moves the branch) before the push or PR in the same
+call is held when the gate would matter: the gate cannot see the commit it will send.
 
 Skip: `PREFLIGHT_SKIP=1 gh pr create ...` or `PREFLIGHT_SKIP=1 git push ...`. A session uses it only when the user asked.
-An error inside the gate blocks too, so a broken gate gets noticed; the skip still works then.
+An error inside the gate blocks too, so a broken gate gets noticed; the skip still works then. So does running
+out of time: the gate stops itself before the hook's 30 s timeout, which would otherwise let the command run.
 
 Text inside quotes and heredoc bodies is prose, not a command, so it is ignored, except `$( )`
 and backticks inside double quotes, which run.
 
 Limits: the command is read best-effort. A `gh pr create` or `git push` inside `bash -c`, `eval`, an alias
-or a script, a PR opened through `gh api`, and a `cd` into a shell variable are not followed. `git push --all`
-and `--mirror` are checked for the current branch only.
+or a script, a PR opened through `gh api`, a `cd` into a shell variable, `$( )` inside an unquoted heredoc body,
+and the scope of a `cd` inside `( )` are not followed. `git push --all`, `--mirror` and the matching refspec `:` are
+checked for the current branch only; `remote.<name>.push` refspecs and `push.default=matching` are not read, and
+wildcard refspecs are not checked. A refspec written as a shell variable is held: write the branch out.
 """
 import json
 import os
@@ -27,6 +35,7 @@ import re
 import shlex
 import subprocess
 import sys
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import profile as prof  # noqa: E402  (which repos are gated comes from the profiles)
@@ -44,6 +53,18 @@ SKIP_HINT = ('Skip the review only if the user asked for that for this PR: rerun
 PUSH_SKIP_HINT = ('Skip the review only if the user asked for that for this push: rerun the command as '
                   '`PREFLIGHT_SKIP=1 git push ...`.')
 PUSH_VALUE_OPTS = {'-o', '--push-option', '--receive-pack', '--exec', '--repo'}
+# Commands that move or switch the branch: one before a push or PR in the same call changes what is sent.
+MOVES = re.compile(START + r'(?:' + ASSIGN + r')*(?:\S*/)?git' + GIT_OPT + r'*\s+(?P<verb>commit|merge|rebase|pull|reset|'
+                   r'cherry-pick|revert|am|checkout|switch)\b')
+DEADLINE = time.monotonic() + 25  # under the hook's 30 s timeout, which would let the command run
+
+
+def budget(cap):
+    """Seconds a subprocess may take: `cap`, cut to what is left before DEADLINE. Out of time raises, which blocks."""
+    left = DEADLINE - time.monotonic()
+    if left < 1:
+        raise TimeoutError('the gate ran out of time before the hook timeout')
+    return min(cap, left)
 
 
 def mask_literals(cmd):
@@ -84,7 +105,7 @@ def mask_literals(cmd):
 
 
 def git(root, *args):
-    r = subprocess.run(['git', '-C', root, *args], capture_output=True, text=True, timeout=10)
+    r = subprocess.run(['git', '-C', root, *args], capture_output=True, text=True, timeout=budget(10))
     return r.stdout.strip() if r.returncode == 0 else None
 
 
@@ -130,9 +151,13 @@ def last_reviewed(common, key):
         return None, ''
     try:
         with open(state_file) as f:
-            return json.load(f).get('lastReviewed'), ''
+            state = json.load(f)
     except (OSError, ValueError) as e:
         return None, f'; its state file could not be read ({e})'
+    if state.get('scope') == 'working-tree' and state.get('modified'):  # it read edits the commit does not hold
+        return None, (f'; its last review, at {str(state.get("lastReviewed"))[:7]}, read uncommitted edits to tracked files, '
+                      'which do not count for a commit. Commit them and review again, or review with --commits-only')
+    return state.get('lastReviewed'), ''
 
 
 def seen_note(root, last, problem):
@@ -142,6 +167,14 @@ def seen_note(root, last, problem):
     if last:
         return None, f'its last review, {str(last)[:7]}, is not in this repo'
     return None, 'it has not reviewed this branch' + problem
+
+
+def moved_before(masked, m):
+    """The git verb of a command before `m` in the same call that moves or switches the branch, or None."""
+    mv = None
+    for mv in MOVES.finditer(masked[:m.start()]):
+        pass
+    return mv.group('verb') if mv else None
 
 
 def check(cmd, masked, m, cwd):
@@ -179,11 +212,18 @@ def check(cmd, masked, m, cwd):
         block(f'the PR is for {named.repo}, but this checkout ({root}) is {here.repo if here.profile else "not one of its repos"}. '
               f'Run gh pr create from the {named.repo} checkout. ' + SKIP_HINT)
 
+    verb = moved_before(masked, m)
+    if verb:
+        block(f'this command runs `git {verb}` before gh pr create, so the review gate cannot see the commit the PR '
+              f'would propose. Run the {verb} as its own command, then gh pr create. ' + SKIP_HINT)
     head = flags.get('head', '')
-    branch = head.split(':', 1)[1] if ':' in head else head
+    owner, _, branch = head.rpartition(':')
+    if owner and owner.lower() != (named.github or '').split('/')[0].lower():
+        block(f'the PR head is in {owner}\'s fork, which the review gate cannot read. ' + SKIP_HINT)
     if branch:
-        commit = (git(root, 'rev-parse', '--verify', '--quiet', f'refs/heads/{branch}^{{commit}}')
-                  or git(root, 'rev-parse', '--verify', '--quiet', f'refs/remotes/origin/{branch}^{{commit}}'))
+        # gh does not push with --head: the PR proposes the remote branch, so origin's copy comes first.
+        commit = (git(root, 'rev-parse', '--verify', '--quiet', f'refs/remotes/origin/{branch}^{{commit}}')
+                  or git(root, 'rev-parse', '--verify', '--quiet', f'refs/heads/{branch}^{{commit}}'))
         if not commit:
             block(f'the review gate cannot find branch {branch} in {root}. ' + SKIP_HINT)
     else:
@@ -208,9 +248,11 @@ def push_args(cmd, masked, end):
         toks = shlex.split(cmd[end:stop])
     except ValueError:
         toks = cmd[end:stop].split()
-    flags, pos, i = set(), [], 0
+    flags, pos, repo, i = set(), [], None, 0
     while i < len(toks):
         t = toks[i]
+        if t == '--repo' and i + 1 < len(toks) or t.startswith('--repo='):
+            repo = toks[i + 1] if t == '--repo' else t.split('=', 1)[1]
         if t == '--':
             pos.extend(toks[i + 1:])
             break
@@ -220,6 +262,9 @@ def push_args(cmd, masked, end):
         if t in PUSH_VALUE_OPTS:
             i += 2
             continue
+        if t.startswith('--repo='):
+            i += 1
+            continue
         if t.startswith('--'):
             flags.add(t.split('=', 1)[0])
         elif t.startswith('-') and len(t) > 1:
@@ -227,13 +272,13 @@ def push_args(cmd, masked, end):
         else:
             pos.append(t)
         i += 1
-    return flags, pos
+    return flags, pos, repo
 
 
 def open_pr(slug, branch):
     """The open PR whose head is `branch` in `slug` itself (not a fork), or None."""
     r = subprocess.run(['gh', 'pr', 'list', '--repo', slug, '--head', branch, '--state', 'open',
-                        '--json', 'number,headRefOid,isCrossRepository'], capture_output=True, text=True, timeout=20)
+                        '--json', 'number,headRefOid,isCrossRepository'], capture_output=True, text=True, timeout=budget(20))
     if r.returncode != 0:
         raise RuntimeError(f'gh pr list failed: {(r.stderr or r.stdout).strip()[:200]}')
     prs = [p for p in json.loads(r.stdout or '[]') if not p.get('isCrossRepository')]
@@ -254,21 +299,24 @@ def check_push(cmd, masked, m, cwd):
     root = git(where, 'rev-parse', '--show-toplevel')
     if root is None:
         return  # not a git checkout: git push fails on its own
-    flags, pos = push_args(cmd, masked, m.end())
+    flags, pos, repo = push_args(cmd, masked, m.end())
     if flags & {'-n', '--dry-run', '-d', '--delete'}:
         return
     current = git(root, 'symbolic-ref', '--quiet', '--short', 'HEAD')
 
     # The remote: as named, or the one git push picks for the current branch.
-    remote = pos[0] if pos else None
+    remote = pos[0] if pos else repo  # a positional repository wins over --repo, as in git
     if remote is None:
         remote = next((r for r in ((current and git(root, 'config', f'branch.{current}.pushRemote')),
                                    git(root, 'config', 'remote.pushDefault'),
                                    (current and git(root, 'config', f'branch.{current}.remote'))) if r), 'origin')
-    url = git(root, 'remote', 'get-url', remote) or remote
-    origin = git(root, 'remote', 'get-url', 'origin')
-    slug = prof.slug_of(url)
-    target = prof.by_slug(slug) if slug else (prof.detect(root) if url == origin else None)
+    origin = git(root, 'remote', 'get-url', '--push', 'origin')
+    target = None
+    for url in (git(root, 'remote', 'get-url', '--push', '--all', remote) or remote).splitlines():  # where git sends it
+        slug = prof.slug_of(url)
+        target = prof.by_slug(slug) if slug else (prof.detect(root) if url == origin else None)
+        if prof.gated(target) and target.github:
+            break
     if not prof.gated(target) or not target.github:
         return
 
@@ -285,6 +333,8 @@ def check_push(cmd, masked, m, cwd):
         items.append((current, git(root, 'rev-parse', 'HEAD'), dst))
     for r in refspecs:
         r = r.lstrip('+')
+        if r == ':' and current:  # matching branches: checked for the current one, like --all
+            r = 'HEAD'
         if not r or r.startswith(':'):
             continue  # a delete
         src, _, dst = r.partition(':')
@@ -293,9 +343,13 @@ def check_push(cmd, masked, m, cwd):
             dst = dst or current
         else:
             name = short_branch(src)
-            if src.startswith('refs/tags/') or git(root, 'rev-parse', '--verify', '--quiet', f'refs/tags/{name}'):
+            if src.startswith('refs/tags/') or (not src.startswith('refs/heads/') and
+                                                git(root, 'rev-parse', '--verify', '--quiet', f'refs/tags/{name}')):
                 continue  # a tag
             commit = git(root, 'rev-parse', '--verify', '--quiet', f'{src}^{{commit}}')
+            if not commit and re.search(r'[$`]', src):
+                block(f'the review gate cannot tell which branch `{src}` is. Write the branch name out in the push. '
+                      + PUSH_SKIP_HINT, what='pushing')
             if not commit:
                 continue  # git push refuses an unknown ref on its own
             key = name if git(root, 'rev-parse', '--verify', '--quiet', f'refs/heads/{name}') else None
@@ -305,8 +359,13 @@ def check_push(cmd, masked, m, cwd):
             items.append((key or dst, commit, dst))
 
     common = git(root, 'rev-parse', '--path-format=absolute', '--git-common-dir')
+    verb = moved_before(masked, m)
     for key_branch, commit, dst in items:
         pr = open_pr(target.github, dst)
+        if pr and verb:
+            block(f'{target.repo} {dst} has an open PR (#{pr.get("number")}), and this command runs `git {verb}` before '
+                  'the push, so the review gate cannot see the commit it sends. Run the '
+                  f'{verb} as its own command, then the push. ' + PUSH_SKIP_HINT, what='pushing')
         if not pr or (pr.get('headRefOid') or '') == commit:
             continue  # no open PR yet, or nothing new to push
         key = re.sub(r'[^A-Za-z0-9._-]+', '_', key_branch)

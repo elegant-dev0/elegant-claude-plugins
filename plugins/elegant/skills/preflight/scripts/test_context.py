@@ -21,7 +21,7 @@ def write(repo, path, text):
         f.write(text)
 
 
-def run(repo, T, name, review_md, origin='https://github.com/acme/api.git', guidance=()):
+def run(repo, T, name, review_md, origin='https://github.com/acme/api.git', guidance=(), scope_kind='working-tree'):
     os.makedirs(repo)
     g(repo, 'init', '-q', '-b', 'main')
     g(repo, 'remote', 'add', 'origin', origin)
@@ -29,16 +29,20 @@ def run(repo, T, name, review_md, origin='https://github.com/acme/api.git', guid
         write(repo, path, '# Rules\n')
     with open(os.path.join(repo, 'a.ts'), 'w') as f:
         f.write('export const a = 1\n')
-    if review_md:
+    def add_review():
         with open(os.path.join(repo, 'REVIEW.md'), 'w') as f:
             f.write('# Review rules\n\n## Never flag\n\n- `**` · Local rule. · 2026-10-24\n')
+    if review_md == 'base' or review_md is True:
+        add_review()
     g(repo, 'add', '-A'); g(repo, 'commit', '-q', '-m', 'base')
     base = g(repo, 'rev-parse', 'HEAD')
     with open(os.path.join(repo, 'a.ts'), 'w') as f:
         f.write('export const a = 2\n')
-    g(repo, 'commit', '-q', '-am', 'Change a')
+    if review_md == 'head':  # the change under review adds it
+        add_review()
+    g(repo, 'add', '-A'); g(repo, 'commit', '-q', '-m', 'Change a')
     head = g(repo, 'rev-parse', 'HEAD')
-    scope = {'repo': 'acme-api', 'repoRoot': repo, 'base': base, 'head': head, 'mode': 'full', 'scope': 'committed',
+    scope = {'repo': 'acme-api', 'repoRoot': repo, 'base': base, 'head': head, 'mode': 'full', 'scope': scope_kind,
              'diffCmd': f'git diff {base}...{head}', 'pr': None, 'uncommitted': {'modified': [], 'untracked': ['new.ts']},
              'commits': ['abc1234 Change a'], 'files': [{'path': 'a.ts', 'added': 1, 'deleted': 1, 'generated': False},
                                                        {'path': 'bun.lock', 'added': 3, 'deleted': 0, 'generated': True}]}
@@ -61,6 +65,8 @@ def main():
                        guidance=('.cursor/rules/db.mdc', '.cursor/rules/app.mdc', '.cursor/rules/notes.txt',
                                  '.github/copilot-instructions.md', '.clinerules/style.md'))
     r5, text5, _ = run(os.path.join(T, 'bare'), T, 'bare', review_md=False, origin='git@github.com:acme/bare.git')
+    r6, text6, _ = run(os.path.join(T, 'headonly'), T, 'headonly', review_md='head')
+    r7, text7, _ = run(os.path.join(T, 'committed'), T, 'committed', review_md=False, scope_kind='committed')
     part = lambda t, title: t.split(f'\n## {title}\n', 1)[-1].split('\n## ', 1)[0] if f'\n## {title}\n' in t else ''
     scope, notes, never, finder, checking = (part(text, x) for x in ('Scope', 'Repo notes', 'Never flag', 'Finder', 'Checking'))
     pchecks = part(text, 'Project checks')
@@ -93,6 +99,11 @@ def main():
         ('no profile and no rules file: says so', r5.returncode == 0 and 'no rules file' in part(text5, 'Repo notes')
          and 'Cursor' in part(text5, 'Repo notes')),
         ('finder: not the prompt template', 'Prompt template' not in finder and 'You are the <name> finder' not in text),
+        ('REVIEW.md added by the change: advisory, not authoritative', r6.returncode == 0
+         and 'advisory' in part(text6, 'Never flag') and 'is authoritative' not in part(text6, 'Never flag')),
+        ('REVIEW.md added by the change: the repo entries still follow', 'no REVIEW.md yet' in part(text6, 'Never flag')
+         and 'Index suggestions' in part(text6, 'Never flag')),
+        ('commits only: untracked files are not listed', r7.returncode == 0 and 'new.ts' not in part(text7, 'Scope')),
         ('checking: the verifier steps and return', '### Steps' in checking and 'verdict: confirmed | refuted' in checking),
     ]
     failed = 0

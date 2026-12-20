@@ -3,13 +3,13 @@
 The profile's folder is then a clone of a repo the team shares. After `ledger.py sync` or `settle`, each of this
 reviewer's reviews of the profile's repos is written to <profile>/results/<login>/<repo>/<branch key>.json, then
 committed and pushed. A reviewer writes only their own folder, so two people never change the same file, and only
-that folder is committed, so a profile edit in progress is never pushed for them. `ledger.py report`, run in one of
-the profile's repos, pulls and reports on everyone's files.
+that folder is committed, so a profile edit in progress is never pushed for them; an unpushed commit that changes
+anything else stops the push. `ledger.py report`, run in one of the profile's repos, pulls and reports on everyone's files.
 
 The login is the reviewer's GitHub login (`gh api user`), or PREFLIGHT_LOGIN. Local paths stay out of the files.
 A pull or push that fails (offline, no access, a conflict) is reported, and the commit waits for the next sync.
 """
-import glob, json, os, re, subprocess
+import glob, hashlib, json, os, re, subprocess
 
 import profile as prof
 
@@ -46,7 +46,9 @@ def slugs(p):
 
 
 def safe(name):
-    return re.sub(r'[^\w.@-]+', '_', str(name))
+    """A file name for name. One that had to change gets a digest of the original, so feat+x and feat_x stay two files."""
+    out = re.sub(r'[^\w.@-]+', '_', str(name))
+    return out if out == str(name) else f"{out}-{hashlib.sha1(str(name).encode()).hexdigest()[:8]}"
 
 
 def write(path, text):
@@ -63,7 +65,9 @@ def write(path, text):
 
 
 def push(d, mine):
-    """Commit this reviewer's folder, then pull and push. Only the network calls that are needed."""
+    """Commit this reviewer's folder, then pull and push. Only the network calls that are needed. A push sends every
+    commit the clone has not pushed, so one that changes anything outside that folder stops it: a profile change
+    goes through its own PR."""
     if not os.path.isdir(os.path.join(d, '.git')):
         return {'pushed': False, 'error': 'the profile folder is not a git clone'}
     git(d, 'add', '--', mine)
@@ -75,6 +79,13 @@ def push(d, mine):
     ok, ahead = git(d, 'rev-list', '--count', '@{u}..HEAD')
     if ok and ahead == '0':
         return {'pushed': False}
+    if ok:
+        folder = os.path.relpath(mine, d).replace(os.sep, '/') + '/'
+        _, names = git(d, 'log', '--format=', '--name-only', '@{u}..HEAD')
+        others = sorted({n for n in names.splitlines() if n and not n.startswith(folder)})
+        if others:
+            return {'pushed': False, 'error': 'the profile clone has unpushed commits that change ' + ', '.join(others[:5])
+                    + ': push those through a PR, then the results go with the next sync'}
     ok, msg = git(d, 'pull', '--rebase', '--autostash', '-q')
     if not ok:
         git(d, 'rebase', '--abort')

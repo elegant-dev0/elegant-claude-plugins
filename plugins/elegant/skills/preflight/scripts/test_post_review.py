@@ -50,9 +50,11 @@ def main():
     checks.append(('every fingerprint reads back whole from its marker',
                    all(getattr(T.MARK.search(f'text\n\n{T.MARKER.format(fp)}\n'), 'group', lambda _: None)(1) == fp for fp in fps)))
     posted = comments[0]['body']  # exactly what build_review sends to GitHub
-    page = {'data': {'repository': {'pullRequest': {'reviewThreads': {'pageInfo': {'hasNextPage': False, 'endCursor': None}, 'nodes': [
+    page = {'data': {'viewer': {'login': 'me'}, 'repository': {'pullRequest': {'reviewThreads': {'pageInfo': {'hasNextPage': False, 'endCursor': None}, 'nodes': [
         {'id': 'T9', 'isResolved': False, 'isOutdated': False, 'path': 'lib/a.ts', 'line': 20, 'originalLine': 20,
-         'comments': {'nodes': [{'databaseId': 9, 'author': {'login': 'me'}, 'createdAt': 't', 'body': posted}]}}]}}}}}
+         'comments': {'nodes': [{'databaseId': 9, 'author': {'login': 'me'}, 'createdAt': 't', 'body': posted}]}},
+        {'id': 'T10', 'isResolved': False, 'isOutdated': False, 'path': 'lib/a.ts', 'line': 20, 'originalLine': 20,
+         'comments': {'nodes': [{'databaseId': 10, 'author': {'login': 'someone'}, 'createdAt': 't', 'body': posted}]}}]}}}}}
     real_gh = T.gh
     T.gh = lambda args, input_text=None: json.dumps(page)
     seen = T.list_threads('o/n', 1)
@@ -61,6 +63,27 @@ def main():
                    seen[0]['ours'] and seen[0]['fingerprint'] == 'app:lib/a.ts:f:inside'
                    and P.build_review({'summary': 'x', 'findings': data['findings'][:1]}, hunks,
                                       {t['fingerprint'] for t in seen if t['ours']}, 'h')[2] == ['app:lib/a.ts:f:inside']))
+    checks.append(('a thread is mine only when my account wrote its first comment, marker or not',
+                   seen[0]['mine'] and seen[1]['ours'] and not seen[1]['mine']))
+
+    # A finding outside the diff lives only in the review body, so the next run must read the bodies too.
+    reviews = json.dumps([body, 'Someone else <!-- preflight:fp=app:lib/a.ts:f:inside -->']) + '\n' + json.dumps([None]) + '\n'
+    P.gh = lambda args, input_text=None: reviews
+    in_bodies = P.body_fps('o/n', 1)
+    checks.append(("a finding posted in a review body is not posted again; a marker in someone else's review doesn't count",
+                   in_bodies == {'app:lib/b.ts:g:outside'}
+                   and P.build_review({'summary': 'x', 'findings': data['findings'][1:2]}, hunks, in_bodies, 'h')[2] == ['app:lib/b.ts:g:outside']))
+    import tempfile
+    with tempfile.NamedTemporaryFile('w', suffix='.json', delete=False) as fh:
+        json.dump({'summary': 'x', 'findings': data['findings'][1:2]}, fh)
+    P.list_threads = lambda repo, pr: []
+    P.gh = lambda args, input_text=None: reviews if args[1].endswith('/reviews') else '[]'
+    sys.argv = ['post_review.py', '--repo', 'o/n', '--pr', '1', '--head', 'h', '--findings', fh.name, '--dry-run']
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        P.main()
+    os.unlink(fh.name)
+    checks.append(('a run reads the review bodies before posting', json.loads(buf.getvalue())['skipped_already_open'] == ['app:lib/b.ts:g:outside']))
 
     # gh --paginate --jq prints one array per page, each on its own line. A patch may itself contain "][".
     pages = (json.dumps([{'filename': 'a.ts', 'patch': '@@ -1,2 +1,3 @@\n x\n+y = m[0]][1]\n w'}]) + '\n'
@@ -72,7 +95,12 @@ def main():
         got = repr(e)
     checks.append(('files from every page are read, and a patch with "][" is left intact',
                    got == {'a.ts': [{1, 2, 3}], 'b.ts': [{5, 6}], 'img.png': []}))
-    fake = [{'id': 'T1', 'ours': True, 'firstCommentId': 7}, {'id': 'T2', 'ours': False, 'firstCommentId': 8}]
+    mine = {'ours': True, 'mine': True, 'comments': [{'author': 'me', 'body': '[✈️ Preflight] **1. A finding**'}]}
+    fake = [{'id': 'T1', 'firstCommentId': 7, **mine}, {'id': 'T2', 'ours': False, 'mine': True, 'firstCommentId': 8},
+            {'id': 'T3', 'ours': True, 'mine': False, 'firstCommentId': 9},
+            {'id': 'T4', 'firstCommentId': 10, **mine, 'comments': mine['comments'] + [
+                {'author': 'author', 'body': 'Fixed in abc1234, thanks'}, {'author': 'me', 'body': '[✈️ Preflight] ✅ Addressed in abc1234'}]},
+            {'id': 'T5', 'firstCommentId': 11, **mine, 'comments': mine['comments'] + [{'author': 'author', 'body': 'Addressed in abc1234'}]}]
     T.list_threads = lambda repo, pr: fake
     def run(*argv):
         sys.argv = ['threads.py', *argv]
@@ -89,6 +117,10 @@ def main():
         ('reply leaves the thread open', '"would_resolve": null' in r1 and '[\\u2708\\ufe0f Preflight] The guard' in r1),
         ('resolve resolves it', '"would_resolve": "T1"' in r2),
         ('both refuse a thread we did not start', 'refusing' in run('reply', *base, 'T2', '--reply', 'x', '--dry-run')),
+        ('both refuse a marked thread another account started', 'refusing' in run('resolve', *base, 'T3', '--reply', 'x', '--dry-run')),
+        ('a resolve retried after its reply went through does not reply again',
+         '"reply": null' in run('resolve', *base, 'T4', '--reply', 'x', '--dry-run')),
+        ("someone else's \"Addressed in\" still gets our reply", '"reply": "[' in run('resolve', *base, 'T5', '--reply', 'x', '--dry-run')),
     ]
     failed = 0
     for name, ok in checks:

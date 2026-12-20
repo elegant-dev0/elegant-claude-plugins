@@ -164,6 +164,14 @@ def main():
     gh_down = {o['line']: (o.get('alreadyRead'), o.get('readTries')) for o in app['settled']['others'] if o['path'] == 'lib/c.ts'}
     L.settle(led, pr_fn=lambda repo, run: prs.get(repo), threads_fn=lambda repo, pr: threads.get((repo, pr), []), reviews_fn=lambda repo, pr: runs)
     gh_up = {o['line']: o.get('alreadyRead') for o in app['settled']['others'] if o['path'] == 'lib/c.ts'}
+    # A failed gh call still lets the commits sync recorded say True; it can't say anything else.
+    for o in app['settled']['others']:
+        o.pop('alreadyRead', None); o.pop('readTries', None)
+    late, app['reviewed'] = app['reviewed'], list(runs)
+    L.settle(led, pr_fn=lambda repo, run: prs.get(repo), threads_fn=lambda repo, pr: threads.get((repo, pr), []), reviews_fn=lambda repo, pr: None)
+    gh_down_recorded = {o['line']: (o.get('alreadyRead'), o.get('readTries')) for o in app['settled']['others'] if o['path'] == 'lib/c.ts'}
+    app['reviewed'] = late
+    L.settle(led, pr_fn=lambda repo, run: prs.get(repo), threads_fn=lambda repo, pr: threads.get((repo, pr), []), reviews_fn=lambda repo, pr: runs)
     real_run = L.shared.run
     L.shared.run = lambda args, cwd=None: (False, 'HTTP 502')
     failed = L.posted_reviews('acme/web', 172)
@@ -188,6 +196,8 @@ def main():
     L.shared.git = real_git
     checks += [
         ('a failed gh call decides nothing, and is tried again', gh_down[200] == (None, 1) and gh_up[200] is True),
+        ('a failed gh call keeps what the recorded commits show', gh_down_recorded[200] == (True, None)
+         and gh_down_recorded[223] == (None, 1)),
         ('posted_reviews says None when gh fails, not []', failed is None and posted == [{'commit': c1, 'at': '2026-10-24T10:00:00Z'}]),
         ('a file renamed since the review is read under its old name', L.already_read(web, moved, runs) is True),
         ('a new copy of a line the file had is not taken for it', L.already_read(web, dup, runs) is False),
@@ -222,6 +232,42 @@ def main():
     checks.append(('report prints', out.returncode == 0 and 'Misses' in out.stdout and '1 PRs settled' in out.stdout))
     subprocess.run([sys.executable, LEDGER_PY, 'note', 'v9: test'], capture_output=True, text=True)
     checks.append(('a note resets the count', L.report(L.load())['settledSinceLastNote'] == 0))
+
+    # Two commands at once: each keeps what the other saved.
+    mine = L.load()
+    base = json.loads(json.dumps(mine))
+    subprocess.run([sys.executable, LEDGER_PY, 'note', 'from another session'], capture_output=True, text=True)
+    theirs = L.load(); theirs['runs']['acme-api:claude_kit-branch']['pr'] = 9; L.save(theirs)
+    mine['runs']['acme-web:claude_offer-check']['pr'] = 173
+    mine['notes'].append({'at': L.now(), 'text': 'from this session'})
+    L.save(mine, base)
+    both = L.load()
+    checks.append(('a save keeps the notes and runs another command saved meanwhile',
+                   [n['text'] for n in both['notes']][-2:] == ['from another session', 'from this session']
+                   and both['runs']['acme-api:claude_kit-branch'].get('pr') == 9 and both['runs']['acme-web:claude_offer-check']['pr'] == 173))
+
+    # A status changed after settle replaces the outcome; an open one keeps its thread's.
+    data['findings'][0]['status'] = 'dismissed'
+    with open(state, 'w') as f:
+        json.dump(data, f)
+    L.sync(led2)
+    fs2 = led2['runs']['acme-web:claude_offer-check']['findings']
+    checks.append(('a status changed since settle replaces the old outcome', fs2['fp-fixed'].get('outcome') == 'declined'
+                   and fs2['fp-old-post'].get('outcome') == 'fixed'))
+
+    # Another repository with the same name and the same branch file keeps its own record.
+    other = os.path.join(T, 'elsewhere')
+    os.makedirs(other)
+    fake_repo(other, 'web', {'claude_offer-check.json': {'lastReviewed': 'fff', 'reviewedAt': '2026-10-24T10:00:00+00:00',
+        'findings': [{'id': 'F1', 'fingerprint': 'fp-elsewhere', 'claim': 'not ours', 'status': 'open'}]}})
+    subprocess.run(['git', '-C', os.path.join(other, 'web'), 'remote', 'add', 'origin', 'https://github.com/someone/web.git'], check=True)
+    os.environ['PREFLIGHT_REPOS'] = os.pathsep.join([web, os.path.join(other, 'web')])
+    L.sync(led2); L.sync(led2)
+    mixed = led2['runs']['acme-web:claude_offer-check']
+    apart = led2['runs'].get('acme-web:claude_offer-check@someone/web', {})
+    checks.append(('a different repo with the same name and branch is never merged into this one',
+                   mixed.get('github') == 'acme/web' and 'fp-elsewhere' not in mixed['findings']
+                   and apart.get('github') == 'someone/web' and list(apart.get('findings', {})) == ['fp-elsewhere']))
 
     failed = 0
     for name, ok in checks:

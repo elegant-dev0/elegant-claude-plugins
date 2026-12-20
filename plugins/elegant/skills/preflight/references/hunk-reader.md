@@ -28,7 +28,7 @@ Your slice: <slices dir>/slice<k>.txt. Write your report to <slices dir>/walk<k>
 
 You own one slice of a change. No other reader looks at these lines, so what you skip is never reviewed. Your slice lists units H1..Hn: each is a hunk, or a piece of a long one. Read and search only: no tests, probes, edits or network. Your report file is the one thing you write. Use at most 45 tool calls.
 
-1. **Read whole.** For each file in the slice, read the whole file at head, not just the hunk. Read the functions the changed code calls, and its callers (the brief lists them).
+1. **Read whole.** For each file in the slice, read the whole file at head (in the working tree, when uncommitted work is in scope), not just the hunk. Read the functions the changed code calls, and its callers (the brief lists them).
 2. **Attack every unit.** For each unit, in order, say to yourself what the changed lines promise, then try to break that promise. Build a concrete case: real values in, step by step through the code, wrong result out.
    - **Logic:** at least three different attacks. A different input. A different order of events, with another user or tab acting between two of its steps. A step that fails halfway. A second run after the first, or a value that changes and then changes back. A value the types allow but the author didn't picture.
    - **State a component or hook keeps:** list each piece, and find the line that clears it when the day, org or record changes. A reset that clears one piece does not clear the next.

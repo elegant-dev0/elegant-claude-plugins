@@ -8,7 +8,7 @@ It holds what each finder would otherwise look up for itself:
 - the functions, types and constants the change touches, with their callers and tests;
 - where the changed names, and the env vars, routes and keys in the diff, appear in the sibling
   repos' main branch;
-- the REVIEW.md "Never flag" lines whose globs match a changed path;
+- the REVIEW.md "Never flag" lines whose globs match a changed path (advisory when only the change adds REVIEW.md);
 - the specs and ADRs the change edits, its commits name, or that mention the changed names.
 
 It reads only: git, and the files git shows. No network, no build. It writes the brief to --out
@@ -23,6 +23,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import profile as prof  # noqa: E402  (sibling repos and generated paths come from the project's profile)
+from scope import numstat  # noqa: E402  (one reading of git's file list, renames and odd names included)
 
 EXCLUDE = [f':(exclude,glob){p}' for p in prof.DEFAULT_GLOBS]  # widened in main() from the profile
 TEST = re.compile(r'(^|/)(__tests__|tests?)/|\.(test|spec)\.[cm]?[jt]sx?$')
@@ -49,7 +50,8 @@ CAP_CODE, CAP_TESTS, CAP_DOCS, CAP_SIB, COMMON = 6, 3, 2, 3, 60
 
 
 def git(*args, cwd=None, ok=(0,)):
-    r = subprocess.run(['git', *args], cwd=cwd, capture_output=True, text=True)
+    # quotePath off: a path with an accent is otherwise printed in quotes and octal escapes.
+    r = subprocess.run(['git', '-c', 'core.quotePath=false', *args], cwd=cwd, capture_output=True, text=True)
     return r.stdout if r.returncode in ok else ''
 
 
@@ -74,24 +76,36 @@ def glob_rx(g):
 
 
 def changed_lines(diff):
-    """(file, text, is_context) for each added, removed or hunk-context line of a unified diff."""
-    cur = None
+    """(file, text, is_context) for each added, removed or hunk-context line of a unified diff.
+
+    A deleted file keeps its old path, so the names it removed are still looked for. The ---/+++ lines
+    count as headers only before a file's first hunk: a removed "-- comment" line is content.
+    """
+    cur, old, header = None, None, False
     for line in diff.splitlines():
-        if line.startswith('+++ '):
-            cur = line[6:] if line.startswith('+++ b/') else None
-        elif line.startswith('--- ') or cur is None:
-            continue
+        if line.startswith('diff --git '):
+            cur, old, header = None, None, True
+        elif header and line.startswith('--- '):
+            old = line[6:] if line.startswith('--- a/') else None
+        elif header and line.startswith('+++ '):
+            cur = line[6:] if line.startswith('+++ b/') else old
         elif line.startswith('@@'):
-            yield cur, line.split('@@', 2)[-1], True
+            header = False
+            if cur is not None:
+                yield cur, line.split('@@', 2)[-1], True
+        elif header or cur is None:
+            continue
         elif line[:1] in '+-':
             yield cur, line[1:], False
 
 
-def collect(diff):
+def collect(diff, generated=()):
     symbols, terms, packages = {}, {}, {}
     for path, text, is_context in changed_lines(diff):
         if TEST.search(path):
             continue  # a test's own helpers and fixtures are not names the change exports
+        if any(rx.search(path) for rx in generated):
+            continue  # generated code would fill the symbol limits before the hand-written change
         if path.endswith('package.json'):
             m = PKG.match(text)
             if m and not is_context and m.group(1) not in MANIFEST_KEYS:
@@ -185,7 +199,7 @@ def sibling_hits(sib, terms, packages=()):
 def review_lines(paths, base, head):
     text, src = git('show', f'{base}:REVIEW.md'), 'base'
     if not text:
-        text, src = git('show', f'{head}:REVIEW.md'), 'head (not at base yet)'
+        text, src = git('show', f'{head}:REVIEW.md'), 'head only: this change adds it, so its lines are advisory'
     picked, in_never = [], False
     for line in text.splitlines():
         if line.startswith('## '):
@@ -245,19 +259,22 @@ def main():
     global EXCLUDE
     EXCLUDE = [f':(exclude,glob){p}' for p in prof.generated_globs(match)]
     diff = git('diff', '--no-ext-diff', '-U0', base) if working else git('diff', '--no-ext-diff', '-U0', f'{base}...{head}')
+    files = [(f['path'], f['added'], f['deleted']) for f in numstat([base] if working else [f'{base}...{head}'], check=False)]
     if working:
-        for f in git('ls-files', '--others', '--exclude-standard').splitlines():
+        for f in git('ls-files', '-z', '--others', '--exclude-standard').split('\0'):
+            if not f:
+                continue
             try:
                 body = open(os.path.join(root, f), errors='replace').read()
             except OSError:
                 continue
-            diff += f'\n+++ b/{f}\n' + ''.join('+' + l + '\n' for l in body.splitlines())
-    numstat = git('diff', '--numstat', base) if working else git('diff', '--numstat', f'{base}...{head}')
-    files = [(p, ad, de) for ad, de, p in (l.split('\t', 2) for l in numstat.splitlines() if l.count('\t') >= 2)]
+            body = body.splitlines()
+            diff += f'\ndiff --git a/{f} b/{f}\n+++ b/{f}\n@@ -0,0 +1,{len(body)} @@\n' + ''.join('+' + l + '\n' for l in body)
+            files.append((f, len(body), 0))
     paths = [p for p, _, _ in files]
     commits = git('log', '--format=%s%n%b', f'{base}..{head}')
     tree = None if working else head
-    symbols, terms, packages = collect(diff)
+    symbols, terms, packages = collect(diff, prof.generated_regexes(match, root))
 
     sibs = opt('--siblings')
     siblings = [s for s in sibs.split(',') if s] if sibs is not None else prof.siblings(root, match)

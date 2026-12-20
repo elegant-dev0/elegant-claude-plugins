@@ -47,6 +47,11 @@ def main():
         'specs/adrs/015-thing.md': 'An ADR.\n',
         'package.json': '{"dependencies": {\n  "ai": "7.0.107"\n}}\n',
         'lib/model.ts': "import { generateText } from 'ai'\n",
+        'lib/gone.ts': 'export function removedHelper() { return 1 }\n',
+        'lib/still.ts': "import { removedHelper } from './gone'\nexport const kept = removedHelper()\n",
+        'lib/old-name.ts': 'export const renamedConst = 1\n' + 'const filler = 0\n' * 20,
+        'notes/例.md': 'x\n',
+        '.gitattributes': 'gen/*.ts linguist-generated\n',
         'REVIEW.md': '# Review rules\n\n## Never flag\n\n'
                      '- `**` · Everything rule. · 2026-10-23\n'
                      '- `lib/**` · Lib rule. · 2026-10-23\n'
@@ -58,8 +63,16 @@ def main():
                                  '  return Math.max(1, Math.min(minutes, MAX_IDLE_MINUTES))\n}\n'
                                  'export const describe = { maxMinutes: MAX_IDLE_MINUTES }\n'
                                  'const ttl = process.env.SMS_SESSION_TIMEOUT_MINUTES\n',
-                'package.json': '{"peerDependencies": {\n  "ai": "^7.0.107"\n}}\n'})
-    g(app, 'commit', '-q', '-am', 'Raise the cap (spec 23)\n\nSee ADR-015.')
+                'package.json': '{"peerDependencies": {\n  "ai": "^7.0.107"\n}}\n',
+                'gen/client.ts': 'export const GeneratedThing = 1\n', 'gen/manual/hand.ts': 'export const handWritten = 1\n',
+                'lib/función.ts': 'export const accentedThing = 1\n',
+                'notes/例.md': 'y\n'})
+    os.remove(os.path.join(app, 'lib/gone.ts'))
+    g(app, 'mv', 'lib/old-name.ts', 'lib/new-name.ts')
+    with open(os.path.join(app, 'lib/new-name.ts'), 'a') as f:
+        f.write('export const addedAfterMove = 2\n')
+    g(app, 'add', '-A')
+    g(app, 'commit', '-q', '-m', 'Raise the cap (spec 23)\n\nSee ADR-015.')
     head = g(app, 'rev-parse', 'HEAD')
     repo(kit, {'src/env.ts': 'export const smsTimeout = Number(process.env.SMS_SESSION_TIMEOUT_MINUTES)\n',
                'src/describe.ts': 'export const sessionIdle = { maxMinutes: 1440 }\n',
@@ -77,7 +90,8 @@ def main():
     sections = {s.split('\n', 1)[0]: s for s in text.split('\n## ')}
     def section(title):
         return next((v for k, v in sections.items() if k.startswith(title)), '')
-    funcs, others, review, specs, deps = (section(t) for t in ('Changed functions', 'Where the changed names', 'REVIEW.md lines', 'Specs', 'Changed dependencies'))
+    funcs, others, review, specs, deps, changed = (section(t) for t in ('Changed functions', 'Where the changed names', 'REVIEW.md lines', 'Specs', 'Changed dependencies', 'Changed files'))
+    removed = funcs.split('### `removedHelper`', 1)[-1].split('###', 1)[0] if '### `removedHelper`' in funcs else ''
     clamp = funcs.split('### `clampIdle`', 1)[-1].split('###', 1)[0] if '### `clampIdle`' in funcs else ''
     kit_part = others.split('### kit', 1)[-1].split('###', 1)[0]
     api_part = others.split('### api', 1)[-1].split('###', 1)[0]
@@ -106,6 +120,12 @@ def main():
         ('deps: its importer is listed', 'lib/model.ts:1' in deps),
         ('specs: an ADR naming the changed package', 'docs/adrs/005-pin.md (' in specs),
         ('deps: found in the other repo', '`ai (package)`' in kit_part and 'package.json:1' in kit_part),
+        ("a deleted file's function is listed, with its surviving caller", 'lib/gone.ts' in removed and 'lib/still.ts:2' in removed),
+        ('a generated file does not fill the symbol list', '`GeneratedThing`' not in funcs),
+        ('a .gitattributes * stays in its folder', '### `handWritten`' in funcs),
+        ('changed files: an accented path is not quoted', '- notes/例.md' in changed and '\\' not in changed),
+        ('an accented file\'s names are found', '### `accentedThing` (changed in lib/función.ts)' in funcs),
+        ('changed files: a rename is its new path', '- lib/new-name.ts' in changed and '=>' not in changed),
     ]
 
     # Uncommitted work: a modified file and an untracked one are part of the brief.
@@ -118,6 +138,7 @@ def main():
     checks += [
         ('working tree: a modified file counts', r2.returncode == 0 and '### `freshThing`' in text2),
         ('working tree: an untracked file counts', '### `brandNewConst`' in text2),
+        ('working tree: an untracked file is in the changed files', '- lib/new.ts (+1 -0)' in text2),
         ('no siblings: says so', 'no sibling repos found' in text2),
     ]
 
@@ -126,6 +147,17 @@ def main():
     subprocess.run([sys.executable, BRIEF, '--base', head, '--head', head, '--siblings', kit, '--out', out3], cwd=app, capture_output=True, text=True)
     text3 = open(out3).read() if os.path.exists(out3) else ''
     checks += [('nothing to search: says it did not search', 'not searched' in text3 and 'none of the changed names' not in text3)]
+
+    # A REVIEW.md that only the change adds is advisory, not the repo's own rules yet.
+    solo = os.path.join(T, 'solo')
+    sbase = repo(solo, {'a.ts': 'export const a = 1\n'})
+    write(solo, {'REVIEW.md': '# Review rules\n\n## Never flag\n\n- `**` · Self-excuse. · 2026-12-20\n'})
+    g(solo, 'add', '-A'); g(solo, 'commit', '-q', '-m', 'Add rules')
+    out4 = os.path.join(T, 'brief4.md')
+    subprocess.run([sys.executable, BRIEF, '--base', sbase, '--head', g(solo, 'rev-parse', 'HEAD'), '--siblings', '', '--out', out4],
+                   cwd=solo, capture_output=True, text=True)
+    text4 = open(out4).read() if os.path.exists(out4) else ''
+    checks += [('REVIEW.md only at head: marked advisory', 'Self-excuse' in text4 and 'advisory' in text4)]
 
     failed = 0
     for name, ok in checks:

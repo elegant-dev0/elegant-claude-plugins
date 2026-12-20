@@ -10,17 +10,24 @@ Our threads carry a hidden marker `<!-- preflight:fp=<fingerprint> -->` in their
 carry another name before `:fp=`; they count as ours too).
 `list` prints JSON: id, isResolved, isOutdated, path, line, raisedOn (the commit, lines and side it was posted on), ours, fingerprint, fixedMark (a comment says
 "Addressed in" or "fixed in <sha>"), title, firstCommentId, and
-each comment's author, time and body (trimmed). Read-only except `reply` and `resolve` without --dry-run.
-Every reply starts with TAG, as everything the skill posts does. Both refuse a thread we did not start.
+each comment's author, time and body (trimmed), and mine (your gh account wrote the first comment).
+Read-only except `reply` and `resolve` without --dry-run.
+Every reply starts with TAG, as everything the skill posts does. Both refuse a thread that is not ours and
+mine: anyone can paste a marker into a comment, so the marker alone does not prove Preflight posted it.
+`resolve` on a thread that already has our "Addressed in" reply only resolves it, so a retry after a failed
+resolve does not reply twice.
 """
 import json, re, subprocess, sys
 
 TAG = '[✈️ Preflight]'  # starts everything the skill posts
 MARK = re.compile(r'<!-- [a-z][a-z-]*:fp=(.+?) -->')  # a fingerprint holds a path, so take all of it
 MARKER = '<!-- preflight:fp={} -->'
-FIXED = re.compile(r'addressed in|fixed in [0-9a-f]{7}', re.I)  # our resolve reply, and CodeRabbit's edit of its own comment
+# Our resolve reply, and CodeRabbit's edit of its own comment ("✅ Addressed in commits abc1234 to def5678").
+# Not "should be addressed in a follow-up", which a finding's own text can say.
+FIXED = re.compile(r'✅\s*addressed in|(addressed|fixed) in (commits? )?[0-9a-f]{7}', re.I)
 QUERY = """
 query($owner:String!, $name:String!, $pr:Int!, $after:String) {
+  viewer { login }
   repository(owner:$owner, name:$name) { pullRequest(number:$pr) {
     reviewThreads(first:100, after:$after) {
       pageInfo { hasNextPage endCursor }
@@ -60,7 +67,8 @@ def list_threads(repo, pr):
         args = ['api', 'graphql', '-f', f'query={QUERY}', '-f', f'owner={owner}', '-f', f'name={name}', '-F', f'pr={pr}']
         if after:
             args += ['-f', f'after={after}']
-        data = json.loads(gh(args))['data']['repository']['pullRequest']['reviewThreads']
+        res = json.loads(gh(args))['data']
+        me, data = res['viewer']['login'], res['repository']['pullRequest']['reviewThreads']
         for t in data['nodes']:
             cs = t['comments']['nodes']
             first = cs[0] if cs else {}
@@ -71,6 +79,7 @@ def list_threads(repo, pr):
                 'raisedOn': {'commit': (first.get('originalCommit') or {}).get('oid'), 'side': t.get('diffSide'),
                              'start': t.get('originalStartLine') or t['originalLine'], 'end': t['originalLine']},
                 'ours': bool(m), 'fingerprint': m.group(1) if m else None,
+                'mine': (first.get('author') or {}).get('login') == me,
                 'fixedMark': any(FIXED.search(c['body'] or '') for c in cs),  # before bodies are trimmed
                 'title': title_of(first.get('body')),
                 'firstCommentId': first.get('databaseId'),
@@ -94,16 +103,21 @@ def main():
         t = next((x for x in list_threads(repo, pr) if x['id'] == tid), None)
         if not t:
             raise SystemExit(f'no thread {tid} on {repo}#{pr}')
-        if not t['ours']:
-            raise SystemExit('refusing: this thread was not started by Preflight')
+        if not (t['ours'] and t['mine']):
+            raise SystemExit('refusing: this thread was not started by Preflight from your account')
         resolve = cmd == 'resolve'
+        cs = t.get('comments') or []
+        if resolve and any(c['author'] == cs[0]['author'] and c['body'].startswith(TAG) and FIXED.search(c['body'])
+                           for c in cs[1:]):  # our "Addressed in" reply went through before; only the resolve is left
+            reply = None
         if '--dry-run' in a:
             print(json.dumps({'would_reply_to': t['firstCommentId'], 'reply': reply, 'would_resolve': tid if resolve else None}))
             return
-        gh(['api', f'repos/{repo}/pulls/{pr}/comments/{t["firstCommentId"]}/replies', '-f', f'body={reply}'])
+        if reply:
+            gh(['api', f'repos/{repo}/pulls/{pr}/comments/{t["firstCommentId"]}/replies', '-f', f'body={reply}'])
         if resolve:
             gh(['api', 'graphql', '-f', 'query=mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{isResolved}}}', '-f', f'id={tid}'])
-        print(json.dumps({'replied': True, 'resolved': tid if resolve else None}))
+        print(json.dumps({'replied': bool(reply), 'resolved': tid if resolve else None}))
         return
     raise SystemExit(__doc__)
 

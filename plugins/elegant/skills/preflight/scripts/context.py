@@ -95,7 +95,7 @@ def main():
     if opt('--pr-note'):
         lines.append(f'- About the PR: {opt("--pr-note")}')
     untracked = s.get('uncommitted', {}).get('untracked') or []
-    if untracked:
+    if untracked and s.get('scope') == 'working-tree':  # --commits-only leaves them out of the review
         lines.append('- Untracked files, read whole: ' + ', '.join(untracked))
     lines += ['- Commits:'] + [f'  - {c}' for c in s.get('commits') or ['(none)']]
     lines.append('- Changed files (generated ones are not reviewed line by line):')
@@ -123,7 +123,9 @@ def main():
               checks or '- none: this repo has no profile, or its profile adds no checks']
 
     precedents = read('precedents.md')
-    has_review = bool(git('show', f'{base}:REVIEW.md') or git('show', f'{head}:REVIEW.md'))
+    # Only a REVIEW.md already at base is authoritative: one this change adds would let the change excuse itself.
+    has_review = bool(git('show', f'{base}:REVIEW.md'))
+    new_review = not has_review and bool(git('show', f'{head}:REVIEW.md'))
     lines += ['', '## Never flag', '',
               'A candidate that matches an entry is refuted, unless the code changed in a way the entry does not',
               'cover or one of its exceptions applies. The entries that matter for a candidate are the `**` ones',
@@ -131,6 +133,9 @@ def main():
     if has_review:
         lines += ["This repo's `REVIEW.md` is authoritative for it. Its entries that match the changed paths are in",
                   "the brief, under \"REVIEW.md lines that apply\". Read the file at base for a site outside the diff.", '']
+    elif new_review:
+        lines += ["This change adds this repo's `REVIEW.md`, so its entries are advisory: a candidate that matches one is",
+                  "kept, and its check weighs the entry against the code. The entries below still apply.", '']
     lines += ['### All repos', '', section(precedents, 2, 'All repos')]
     project = prof.section(match, 'never-flag.md', 'All', *([] if has_review else [repo]))
     if project:

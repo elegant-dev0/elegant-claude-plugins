@@ -37,16 +37,36 @@ def patch_id(diff_text):
     return r.stdout.split()[0] if r.stdout.strip() else None
 
 
-def numstat(range_args):
-    out = git('diff', '--numstat', *range_args) or ''
-    files = []
-    for line in out.splitlines():
-        a, d, path = line.split('\t', 2)
-        if ' => ' in path:  # rename: keep the new path
-            path = re.sub(r'\{[^{}]* => ([^{}]*)\}', r'\1', path).replace('//', '/')
-            path = path.split(' => ')[-1]
+def numstat(range_args, check=True):
+    """Changed files with their line counts. -z keeps each path as it is, and a rename keeps its new path."""
+    recs = (git('diff', '--numstat', '-z', *range_args, check=check, strip=False) or '').split('\0')
+    files, i = [], 0
+    while i < len(recs):
+        rec, i = recs[i], i + 1
+        if rec.count('\t') < 2:
+            continue
+        a, d, path = rec.split('\t', 2)
+        if not path:  # a rename: the old path, then the new one
+            path, i = (recs[i + 1] if i + 1 < len(recs) else ''), i + 2
         files.append({'path': path, 'added': int(a) if a.isdigit() else 0, 'deleted': int(d) if d.isdigit() else 0})
     return files
+
+
+def status():
+    """(modified, untracked) paths from `git status`, read with -z so a path is never quoted or joined to its old name."""
+    recs = (git('status', '--porcelain', '-z', '--untracked-files=all', strip=False) or '').split('\0')
+    modified, untracked, i = [], [], 0
+    while i < len(recs):
+        rec, i = recs[i], i + 1
+        if len(rec) < 4:
+            continue
+        if rec.startswith('?? '):
+            untracked.append(rec[3:])
+            continue
+        modified.append(rec[3:])
+        if 'R' in rec[:2] or 'C' in rec[:2]:
+            i += 1  # a rename or copy: its old path follows
+    return modified, untracked
 
 
 def main():
@@ -86,9 +106,7 @@ def main():
         base_ref = f'origin/{base_branch}' if git('rev-parse', '--verify', '--quiet', f'origin/{base_branch}', check=False) else base_branch
     base = git('merge-base', base_ref, head)
 
-    status = git('status', '--porcelain', '--untracked-files=all', strip=False) or ''
-    modified = [l[3:] for l in status.splitlines() if len(l) > 3 and not l.startswith('??')]
-    untracked = [l[3:] for l in status.splitlines() if l.startswith('?? ')]
+    modified, untracked = status()
     working_tree = bool(modified or untracked) and not commits_only
 
     gen = prof.generated_regexes(match, root)
@@ -100,7 +118,7 @@ def main():
         diff_cmd = f'git diff {base}...{head}'
     for f in files:
         f['generated'] = any(p.search(f['path']) for p in gen)
-    for u in untracked:
+    for u in untracked if working_tree else []:  # --commits-only leaves local-only files out
         if u.endswith('/'):
             continue
         try:
@@ -139,13 +157,16 @@ def main():
         if known:
             ancestor = subprocess.run(['git', 'merge-base', '--is-ancestor', last, head]).returncode == 0
             changed = []
-            for f in files:
-                if f.get('untracked'):
-                    changed.append(f['path']); continue
-                old = git('diff', f'{last_base}...{last}', '--', f['path'], check=False)
-                new = git('diff', base, '--', f['path'], check=False) if working_tree else git('diff', f'{base}...{head}', '--', f['path'], check=False)
+            # The last review's paths too: a file it saw changed that is now back as at base has a patch that went away.
+            gone = [f['path'] for f in numstat([f'{last_base}...{last}'], check=False)
+                    if f['path'] not in {g['path'] for g in files} and (not named or f['path'] in named)]
+            for path, untracked_ in [(f['path'], f.get('untracked')) for f in files] + [(p, False) for p in gone]:
+                if untracked_:
+                    changed.append(path); continue
+                old = git('diff', f'{last_base}...{last}', '--', path, check=False)
+                new = git('diff', base, '--', path, check=False) if working_tree else git('diff', f'{base}...{head}', '--', path, check=False)
                 if patch_id(old) != patch_id(new):
-                    changed.append(f['path'])
+                    changed.append(path)
             commits = (git('log', '--no-merges', '--format=%h %s', f'{last}..{head}', check=False) or '').splitlines() if ancestor else []
             increment = {'last': last, 'lastBase': last_base, 'rebasedOrForced': not ancestor,
                          'files': changed, 'commits': commits, 'sameAsLast': not changed}
@@ -154,7 +175,7 @@ def main():
                          'commits': [], 'sameAsLast': False, 'note': 'last reviewed commit no longer exists locally'}
 
     if mode == 'auto':
-        spec_like = files and all(re.match(r'^specs/|/adrs/|\.mdx?$', f['path']) for f in files if not f['generated'])
+        spec_like = files and all(re.search(r'^specs/|(^|/)adrs/|\.mdx?$', f['path']) for f in files if not f['generated'])
         mode = 'push' if increment else ('spec' if spec_like else 'full')
 
     print(json.dumps({

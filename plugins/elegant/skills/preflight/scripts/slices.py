@@ -16,7 +16,7 @@ on the branch and head, so two reviews at one commit on different branches keep 
 
 The second form reads the readers' reports, walk1.md, walk2.md, ... in DIR, plus any walk<k>b.md
 a replacement reader wrote, and lists every unit with no verdict in a WALK row: no row, an empty
-verdict, or "not reached". It exits 1 when any is missing, or a report is.
+verdict, or "not reached" (with or without a reason). It exits 1 when any is missing, or a report is.
 
 It reads only git, and the files git shows.
 """
@@ -38,7 +38,9 @@ START = re.compile(
     r'|\s{0,4}(?:describe|it|test|beforeEach|afterEach)(?:\.\w+)*\('
     r'|(?i:create|alter|drop|grant|revoke|insert|update|delete|comment on)\b|-- |/\*\*|@)')
 ROW = re.compile(r'^[\s|*`\[-]*(H\d+(?:\s*(?:-|–|,|to|and)\s*H?\d+)*)\]?')
-NO_VERDICT = re.compile(r'^\W*(?:not (?:reached|read|done)|skipped|todo|tbd|n/?a)?\W*$', re.I)
+# No verdict: empty, or a status that says the unit wasn't read, alone or with a reason after a colon,
+# dash or bracket ("not reached: out of calls"). "not reached by any caller" is a verdict.
+NO_VERDICT = re.compile(r'^\W*(?:(?:not (?:reached|read|done)|skipped|todo|tbd)(?:\s*[:;,(\u2014\u2013-].*)?|n/?a)?\W*$', re.I)
 HEADER = re.compile(r'(?m)^(?:rename from|rename to|copy from|copy to|old mode|new mode) .*$')
 
 

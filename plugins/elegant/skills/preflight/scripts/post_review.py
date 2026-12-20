@@ -10,7 +10,8 @@ FILE.json: {"summary": "<markdown for the review body>",
 - A finding whose lines sit inside the PR diff (right side) becomes an inline comment.
 - Any other finding is listed in the review body under "Outside the diff".
 - Each comment gets a hidden marker `<!-- preflight:fp=<fingerprint> -->`. A finding whose
-  fingerprint already has an open thread on this PR is skipped, so a re-run never duplicates.
+  fingerprint already has an open thread on this PR, or sits in an earlier Preflight review's body
+  (a finding outside the diff has no thread), is skipped, so a re-run never duplicates.
 - The review is posted with event COMMENT at the given head SHA: it never approves or blocks.
 - The review body and every thread start with "[✈️ Preflight]", the reviewer's name. The comments
   still show your GitHub account as the author, because they go through your gh token.
@@ -19,7 +20,7 @@ FILE.json: {"summary": "<markdown for the review body>",
 import json, os, re, subprocess, sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from threads import MARKER, TAG, list_threads, tagged  # noqa: E402
+from threads import MARK, MARKER, TAG, list_threads, tagged  # noqa: E402
 
 
 def gh(args, input_text=None):
@@ -56,6 +57,12 @@ def diff_lines(repo, pr):
             cur.add(n); n += 1
         out[f['filename']] = hunks
     return out
+
+
+def body_fps(repo, pr):
+    """Fingerprints in the bodies of earlier Preflight reviews on this PR: the findings posted outside the diff."""
+    bodies = json_pages(gh(['api', f'repos/{repo}/pulls/{pr}/reviews', '--paginate', '--jq', '[.[] | .body]']))
+    return {fp for b in bodies if (b or '').startswith(TAG) for fp in MARK.findall(b)}
 
 
 FOOTER = ('<sub>Code Preflight, from the elegant plugin, checks every finding against the code before posting. '
@@ -95,7 +102,7 @@ def main():
     repo = a[a.index('--repo') + 1]; pr = int(a[a.index('--pr') + 1])
     head = a[a.index('--head') + 1]; data = json.load(open(a[a.index('--findings') + 1]))
     dry = '--dry-run' in a
-    open_fps = {t['fingerprint'] for t in list_threads(repo, pr) if t['ours'] and not t['isResolved']}
+    open_fps = {t['fingerprint'] for t in list_threads(repo, pr) if t['ours'] and not t['isResolved']} | body_fps(repo, pr)
     payload, outside, skipped = build_review(data, diff_lines(repo, pr), open_fps, head)
     comments = payload['comments']
     if dry:
