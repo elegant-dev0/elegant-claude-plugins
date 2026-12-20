@@ -30,6 +30,8 @@ esac
 # Answers from ./package.json, so a test can tell which copy of it was audited.
 FAKE_BUN = '''#!/bin/bash
 [ -n "$FAKE_BUN_GARBAGE" ] && { echo 'error: lockfile not found'; exit 0; }
+[ -f bun.lock ] || [ -f bun.lockb ] || { echo 'error: no lockfile' >&2; exit 1; }
+[ -f bun.lockb ] && ! head -c4 bun.lockb | od -An -tx1 | tr -s ' ' | grep -q '00 ff 01 fe' && { echo 'error: bad lockb' >&2; exit 1; }
 grep -q '"evil"' package.json 2>/dev/null || { echo '{}'; exit 0; }
 echo '{"evil":[{"severity":"high","title":"bad","url":"u"}]}'; exit 1
 '''
@@ -147,6 +149,7 @@ def main():
     ok('git show failing: non-zero exit, no JSON', code != 0 and isinstance(out, str) and 'git show' in out, (code, str(out)[:200]))
 
     # gitleaks: exit 1 is findings only with a report; without one it is a failure.
+    tool(os.path.join(T, 'bunbin'), 'bun', FAKE_BUN)
     lkdir = os.path.join(T, 'leakbin')
     tool(lkdir, 'gitleaks', FAKE_GITLEAKS)
     lenv = dict(env, PATH=lkdir + os.pathsep + env['PATH'])
@@ -157,13 +160,18 @@ def main():
 
     # bun audit: committed mode audits head's package.json, and non-JSON output is a failure.
     write(repo, {'package.json': '{"dependencies": {"evil": "1.0.0"}}\n'})
-    phead = commit(repo, 'deps')
+    nolock = commit(repo, 'deps without a lockfile')
+    code, out_nolock = run(repo, '--base', head, '--head', nolock, '--online',
+                    env=dict(env, PATH=os.path.join(T, 'bunbin') + os.pathsep + env['PATH']))
+    with open(os.path.join(repo, 'bun.lockb'), 'wb') as f:
+        f.write(bytes([0, 0xff, 1, 0xfe, 0x80, 0x81]))  # not valid UTF-8: a text copy would mangle it
+    phead = commit(repo, 'binary lockfile')
     write(repo, {'package.json': '{"dependencies": {}}\n'})  # an uncommitted fix must not hide head's advisory
     bundir = os.path.join(T, 'bunbin')
-    tool(bundir, 'bun', FAKE_BUN)
     benv = dict(env, PATH=bundir + os.pathsep + env['PATH'])
     code, out = run(repo, '--base', head, '--head', phead, '--online', env=benv)
-    ok("bun audit: committed mode audits head's package.json", out['tools'].get('bun audit') == 'ran' and found(out, 'high', 'bun.lock'), (out['tools'], out['hits']))
+    ok('bun audit: no loadable lockfile is failed, not a clean run', out_nolock['tools'].get('bun audit', '').startswith('failed'), out_nolock['tools'])
+    ok("bun audit: committed mode audits head's package.json and binary bun.lockb", out['tools'].get('bun audit') == 'ran' and found(out, 'high', 'bun.lock'), (out['tools'], out['hits']))
     code, out = run(repo, '--base', head, '--head', phead, '--online', env=dict(benv, FAKE_BUN_GARBAGE='1'))
     ok('bun audit: non-JSON output is failed', out['tools'].get('bun audit', '').startswith('failed: output was not JSON'), out['tools'])
     g(repo, 'checkout', '-q', '--', '.')

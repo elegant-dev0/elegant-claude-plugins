@@ -99,6 +99,13 @@ def main():
         d = tempfile.mkdtemp(prefix='preflight-scan-'); temps.append(d)
         for p in paths:
             os.makedirs(os.path.dirname(os.path.join(d, p)), exist_ok=True)
+            if p.endswith('.lockb'):  # binary: copy head's bytes, not decoded text
+                blob = subprocess.run(['git', 'cat-file', 'blob', f'{head}:{p}'], capture_output=True, timeout=60)
+                if blob.returncode:
+                    sys.exit(f'scan.py: git cat-file {head}:{p} failed (exit {blob.returncode}): {blob.stderr.decode(errors="replace").strip()}')
+                with open(os.path.join(d, p), 'wb') as f:
+                    f.write(blob.stdout)
+                continue
             with open(os.path.join(d, p), 'w') as f:
                 f.write(read(p))
         return d
@@ -238,11 +245,12 @@ def main():
                     hit('deps', 'unpinned-or-remote-dependency', p, n, f'{dm.group(1)}: "{v}"', 'Minor')
     lock_changed = any(re.search(r'(^|/)(bun\.lockb?|package\.json)$', p) for p in changed)
     if lock_changed and online:
-        # Committed mode audits head's manifests and lockfile, not local edits (bun.lockb is binary: not copied).
+        # Committed mode audits head's manifests and lockfile (bun.lockb copied as bytes), not local edits.
         manifests = [] if wt else [p for p in git('ls-tree', '-r', '-z', '--name-only', head).split('\0')
-                                   if re.search(r'(^|/)package\.json$|^bun\.lock$', p)]
+                                   if re.search(r'(^|/)package\.json$|^bun\.lockb?$', p)]
         code, out, err = sh(['bun', 'audit', '--json', '--audit-level=moderate'], cwd=snapshot(manifests), timeout=180)
-        tools['bun audit'] = 'ran' if code in (0, 1) else f'failed: {(err or out)[:120]}'
+        # Exit 1 is "advisories found" only with output; with none, bun failed (no loadable lockfile, say).
+        tools['bun audit'] = 'ran' if code == 0 or (code == 1 and out.strip()) else f'failed (exit {code}): {(err or out).strip()[:120]}'
         try:
             data = json.loads(out or '{}')
             for pkg, advs in (data.items() if isinstance(data, dict) else []):
