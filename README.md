@@ -7,11 +7,11 @@ A plugin marketplace for Elegant Labs. It holds one plugin, **elegant**, which b
 In Claude Code:
 
 ```
-/plugin marketplace add elegant-dev0/claude-plugins
+/plugin marketplace add elegant-dev0/elegant-claude-plugins
 /plugin install elegant@elegant-labs
 ```
 
-Or from a terminal: `claude plugin marketplace add elegant-dev0/claude-plugins`, then `claude plugin install elegant@elegant-labs`. Restart Claude Code afterwards.
+Or from a terminal: `claude plugin marketplace add elegant-dev0/elegant-claude-plugins`, then `claude plugin install elegant@elegant-labs`. Restart Claude Code afterwards.
 
 To update later, run `claude plugin marketplace update elegant-labs` and then `claude plugin update elegant@elegant-labs`.
 
