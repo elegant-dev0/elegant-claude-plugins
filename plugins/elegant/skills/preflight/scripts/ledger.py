@@ -5,14 +5,17 @@ Usage:
   ledger.py sync                      copy the review state files of this repo, and of every repo the
                                       ledger has seen and its profile's siblings, into the ledger
   ledger.py settle [--include-open]   for each reviewed PR that is merged or closed, read its threads
-                                      (gh, read-only): which of our findings were fixed, declined or
-                                      ignored, and which other reviewers' findings were fixed
+                                      (through gh, posting nothing): which of our findings were fixed, declined or
+                                      ignored, which other reviewers' findings were fixed, and whether
+                                      a review had already read the code each of those is about
+                                      (fetches a commit this clone lacks; writes no branch or ref)
   ledger.py report [--since DATE] [--json] [--mine]
   ledger.py note "TEXT"               record a change to the skill, so reports compare before and after
 
-A finding another reviewer raised, that the author fixed, and that sits nowhere near one of ours
-is a miss: the thing to learn from. The ledger lives at ~/.claude/preflight/ledger.json
-(PREFLIGHT_LEDGER overrides it).
+A finding another reviewer raised, that the author fixed, that sits nowhere near one of ours, and
+whose code a review had already read when it was raised, is a miss: the thing to learn from. One on
+code no recorded review had read yet is timing, and is counted apart.
+The ledger lives at ~/.claude/preflight/ledger.json (PREFLIGHT_LEDGER overrides it).
 PREFLIGHT_REPOS (paths joined by the OS path separator) replaces the repo discovery, for tests.
 
 In a profile with "sharedResults": true (shared.py), sync and settle also push this reviewer's runs
@@ -22,7 +25,7 @@ import datetime, glob, json, os, re, subprocess, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-from threads import title_of  # noqa: E402
+from threads import TAG, title_of  # noqa: E402
 import profile as prof  # noqa: E402
 import shared  # noqa: E402
 LEDGER = os.environ.get('PREFLIGHT_LEDGER') or os.path.expanduser('~/.claude/preflight/ledger.json')
@@ -139,6 +142,10 @@ def sync(led):
                 run['findings'][fid] = {**old, **{k: f.get(k) for k in (
                     'id', 'fingerprint', 'claim', 'severity', 'category', 'finders', 'sites', 'threadId', 'statusNote')},
                     'status': STATUS.get(str(f.get('status')).lower(), 'open')}
+            # lastReviewed moves on with each review, so keep every commit it has named
+            past = run.setdefault('reviewed', [])
+            if data.get('lastReviewed') and data['lastReviewed'] not in [p['commit'] for p in past]:
+                past.append({'commit': data['lastReviewed'], 'at': data.get('reviewedAt')})
             seen += 1
     return seen
 
@@ -168,14 +175,76 @@ def gh_pr(repo, run):
     return (data[0] if data else None) if isinstance(data, list) else data
 
 
-def settle(led, include_open=False, pr_fn=gh_pr, threads_fn=None):
+def posted_reviews(slug, number):
+    """The commits our posted reviews name: runs from before the ledger kept every commit have only these."""
+    r = subprocess.run(['gh', 'api', f'repos/{slug}/pulls/{number}/reviews?per_page=100', '--paginate', '-q',
+                        f'.[] | select(.body | startswith("{TAG}")) | [.commit_id, .submitted_at] | @tsv'], capture_output=True, text=True)
+    rows = [ln.split('\t') for ln in r.stdout.splitlines()] if r.returncode == 0 else []
+    return [{'commit': c, 'at': at} for c, at in rows]
+
+
+def when(at):
+    try:
+        t = datetime.datetime.fromisoformat(str(at).replace('Z', '+00:00'))
+    except ValueError:
+        return None
+    return t if t.tzinfo else t.replace(tzinfo=datetime.timezone.utc)
+
+
+def file_at(root, commit, path):
+    """The file's lines at a commit, [] when the commit has no such file, None when the commit can't be had."""
+    if not git(root, 'rev-parse', '-q', '--verify', f'{commit}^{{commit}}'):
+        git(root, 'fetch', '-q', '--no-tags', '--no-write-fetch-head', 'origin', commit)
+        if not git(root, 'rev-parse', '-q', '--verify', f'{commit}^{{commit}}'):
+            return None
+    r = subprocess.run(['git', '-C', root, 'show', f'{commit}:{path}'], capture_output=True, text=True, errors='replace')
+    return [ln.strip() for ln in r.stdout.split('\n')] if r.returncode == 0 else []
+
+
+def already_read(root, t, reviewed, read=file_at):
+    """Had a review read the lines this thread is about before it was raised? None when that can't be told.
+
+    It compares text, not history, so a rebase between the two doesn't matter. Lines that say little ("}")
+    are widened until they can be recognized."""
+    on, raised = t.get('raisedOn') or {}, when(((t.get('comments') or [{}])[0]).get('at'))
+    if not root or not os.path.isdir(root) or not raised or not on.get('commit') or not on.get('end') or on.get('side') == 'LEFT':
+        return None
+    lines = read(root, on['commit'], t['path'])
+    if not lines or on['end'] > len(lines):
+        return None
+    a, b = on['start'] - 1, on['end']
+    while len(re.findall(r'\w', ''.join(lines[a:b]))) < 20 and (a > 0 or b < len(lines)):
+        a, b = max(a - 1, 0), min(b + 1, len(lines))
+    block, unsure = lines[a:b], not reviewed
+    for r in reviewed:
+        at = when(r.get('at'))
+        if at and at > raised:
+            continue
+        then = read(root, r['commit'], t['path'])
+        if then is None:
+            unsure = True
+        elif any(then[i:i + len(block)] == block for i in range(len(then) - len(block) + 1)):
+            return True
+    return None if unsure else False
+
+
+def is_miss(t):
+    return t['outcome'] == 'fixed' and not t['nearOurs']
+
+
+def settle(led, include_open=False, pr_fn=gh_pr, threads_fn=None, reviews_fn=posted_reviews):
     if threads_fn is None:
         from threads import list_threads as threads_fn
     done = 0
     for key, run in led['runs'].items():
-        if run.get('settled', {}).get('prState') in ('MERGED', 'CLOSED'):
+        before = run.get('settled', {})
+        final = before.get('prState') in ('MERGED', 'CLOSED')
+        # settled before alreadyRead existed: read its threads once more, on the machine that has the repo
+        if final and not (run.get('repoRoot') and any(is_miss(t) and 'alreadyRead' not in t for t in before.get('others', []))):
             continue
         pr = pr_fn(run['repo'], run)
+        if final and not pr:
+            continue
         if not pr:
             run['settled'] = {'at': now(), 'prState': 'none'}
             continue
@@ -194,7 +263,7 @@ def settle(led, include_open=False, pr_fn=gh_pr, threads_fn=None):
             if t:
                 f['thread'] = thread_outcome(t)
             f['outcome'] = f['status'] if f['status'] != 'open' else f.get('thread', 'open')
-        others = []
+        others, reviewed = [], None
         for t in threads:
             if t in mine:
                 continue
@@ -202,7 +271,11 @@ def settle(led, include_open=False, pr_fn=gh_pr, threads_fn=None):
             others.append({'by': first.get('author'), 'path': t['path'], 'line': t['line'], 'outcome': thread_outcome(t),
                            'title': t.get('title') or title_of(first.get('body')),
                            'nearOurs': near(t, spots), 'nearRefuted': near(t, refuted)})
-        run['settled'] = {'at': now(), 'prState': pr['state'], 'url': pr.get('url'), 'others': others}
+            if is_miss(others[-1]):
+                if reviewed is None:
+                    reviewed = (run.get('reviewed') or []) + reviews_fn(run['github'], pr['number'])
+                others[-1]['alreadyRead'] = already_read(run.get('repoRoot'), t, reviewed)
+        run['settled'] = {'at': before['at'] if final else now(), 'prState': pr['state'], 'url': pr.get('url'), 'others': others}
         done += 1
     return done
 
@@ -211,7 +284,7 @@ def report(led, since=None):
     runs = [r for r in led['runs'].values() if not since or (r.get('reviewedAt') or '') >= since]
     out = {'reviews': len(runs), 'settled': sum(r.get('settled', {}).get('prState') in ('MERGED', 'CLOSED') for r in runs),
            'outcomes': {}, 'byVersion': {}, 'byFinder': {}, 'bySeverity': {}, 'byReviewer': {}, 'misses': [], 'missesRefuted': 0,
-           'missesBy': {}, 'declined': []}
+           'missesBy': {}, 'notReadYet': 0, 'readUnknown': 0, 'declined': []}
     def bump(table, name, outcome):
         row = table.setdefault(name or 'unrecorded', {})
         row[outcome] = row.get(outcome, 0) + 1
@@ -232,7 +305,9 @@ def report(led, since=None):
             if o == 'declined':
                 out['declined'].append(f"{r['repo']}#{r.get('pr')}: {f.get('claim')} ({f.get('statusNote') or 'declined on the thread'})")
         for t in r.get('settled', {}).get('others', []):
-            if t['outcome'] == 'fixed' and not t['nearOurs']:
+            if is_miss(t) and not t.get('alreadyRead'):
+                out['notReadYet' if t.get('alreadyRead') is False else 'readUnknown'] += 1
+            elif is_miss(t):
                 bump(out['byVersion'], ver, 'misses')
                 out['missesRefuted'] += bool(t.get('nearRefuted'))
                 out['missesBy'][t['by'] or 'unknown'] = out['missesBy'].get(t['by'] or 'unknown', 0) + 1
@@ -265,11 +340,12 @@ def print_report(r):
         for name, row in sorted(r[key].items()):
             extra = ''.join(f", {row[k]} {k}" for k in ('reviews', 'misses') if row.get(k))
             print(f'  {name}: {rate(row)}{extra}')
-    print(f"\nMisses: other reviewers' findings the author fixed, nowhere near ours ({len(r['misses'])}, "
+    print(f"\nMisses: other reviewers' findings the author fixed, on code a review had already read, nowhere near ours ({len(r['misses'])}, "
           f"{r['missesRefuted']} where a check refuted a candidate):")
     print('\n'.join(f'  {m}' for m in r['misses'][-15:]) or '  none yet')
     if r['missesBy']:
         print('  By the reviewer that raised them: ' + ', '.join(f'{k} {v}' for k, v in sorted(r['missesBy'].items(), key=lambda kv: -kv[1])))
+    print(f"  Not counted: {r['notReadYet']} on code no recorded review had read yet, {r['readUnknown']} where that can't be told.")
     print(f"\nOur declined findings, candidates for a Never-flag line ({len(r['declined'])}):")
     print('\n'.join(f'  {d}' for d in r['declined'][-10:]) or '  none yet')
     print(f"\n{r['settledSinceLastNote']} PRs settled since the last recorded change to the skill. At 20, act on this report (SKILL.md, Step 7).")

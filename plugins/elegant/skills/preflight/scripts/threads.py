@@ -8,7 +8,7 @@ Usage:
 
 Our threads carry a hidden marker `<!-- preflight:fp=<fingerprint> -->` in their first comment (older ones
 carry another name before `:fp=`; they count as ours too).
-`list` prints JSON: id, isResolved, isOutdated, path, line, ours, fingerprint, fixedMark (a comment says
+`list` prints JSON: id, isResolved, isOutdated, path, line, raisedOn (the commit, lines and side it was posted on), ours, fingerprint, fixedMark (a comment says
 "Addressed in" or "fixed in <sha>"), title, firstCommentId, and
 each comment's author, time and body (trimmed). Read-only except `reply` and `resolve` without --dry-run.
 Every reply starts with TAG, as everything the skill posts does. Both refuse a thread we did not start.
@@ -24,8 +24,8 @@ query($owner:String!, $name:String!, $pr:Int!, $after:String) {
   repository(owner:$owner, name:$name) { pullRequest(number:$pr) {
     reviewThreads(first:100, after:$after) {
       pageInfo { hasNextPage endCursor }
-      nodes { id isResolved isOutdated path line originalLine
-        comments(first:50) { nodes { databaseId author { login } createdAt body } } } } } } }
+      nodes { id isResolved isOutdated path line originalLine originalStartLine diffSide
+        comments(first:50) { nodes { databaseId author { login } createdAt body originalCommit { oid } } } } } } } }
 """
 
 
@@ -68,6 +68,8 @@ def list_threads(repo, pr):
             threads.append({
                 'id': t['id'], 'isResolved': t['isResolved'], 'isOutdated': t['isOutdated'],
                 'path': t['path'], 'line': t['line'] or t['originalLine'],
+                'raisedOn': {'commit': (first.get('originalCommit') or {}).get('oid'), 'side': t.get('diffSide'),
+                             'start': t.get('originalStartLine') or t['originalLine'], 'end': t['originalLine']},
                 'ours': bool(m), 'fingerprint': m.group(1) if m else None,
                 'fixedMark': any(FIXED.search(c['body'] or '') for c in cs),  # before bodies are trimmed
                 'title': title_of(first.get('body')),

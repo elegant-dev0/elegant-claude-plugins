@@ -21,10 +21,22 @@ def fake_repo(root, folder, states):
             json.dump(data, f)
 
 
-def thread(fp, path, line, comments, resolved=False, outdated=False, fixed=False):
+def commit(path, name, text):
+    """Write one file, commit it, and return the commit."""
+    os.makedirs(os.path.dirname(os.path.join(path, name)), exist_ok=True)
+    with open(os.path.join(path, name), 'w') as f:
+        f.write(text)
+    g = ['git', '-C', path, '-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false']
+    subprocess.run([*g, 'add', name], check=True)
+    subprocess.run([*g, 'commit', '-qm', name], check=True)
+    return subprocess.run([*g, 'rev-parse', 'HEAD'], capture_output=True, text=True, check=True).stdout.strip()
+
+
+def thread(fp, path, line, comments, resolved=False, outdated=False, fixed=False, on=None, at='2026-10-24T12:00:00Z'):
     return {'id': f'T-{path}-{line}', 'ours': fp is not None, 'fingerprint': fp, 'path': path, 'line': line,
             'isResolved': resolved, 'isOutdated': outdated, 'fixedMark': fixed,
-            'comments': [{'author': a, 'body': b} for a, b in comments]}
+            'raisedOn': {'commit': on, 'side': 'RIGHT', 'start': line, 'end': line},
+            'comments': [{'author': a, 'at': at, 'body': b} for a, b in comments]}
 
 
 def main():
@@ -48,11 +60,26 @@ def main():
     fake_repo(T, 'api-server', {'claude_kit-branch.json': {'lastReviewed': 'def', 'reviewedAt': '2026-10-24T11:00:00+00:00',
                                                                'scope': 'quick', 'findings': []}})
 
+    web = os.path.join(T, 'web')
+    old = ''.join(f'const value_number_{i} = load({i});\n' for i in range(1, 221))
+    c1 = commit(web, 'lib/c.ts', old + '}\n')  # reviewed; line 200 is in it
+    c2 = commit(web, 'lib/c.ts', '\n// a new first line\n' + old + 'const added_after_review = load();\n}\n')  # not reviewed yet
+    state = os.path.join(web, '.git', 'preflight', 'claude_offer-check.json')
+    with open(state) as f:
+        data = json.load(f)
+    data['lastReviewed'] = c1
+    with open(state, 'w') as f:
+        json.dump(data, f)
+
     spec = importlib.util.spec_from_file_location('ledger', LEDGER_PY)
     L = importlib.util.module_from_spec(spec); spec.loader.exec_module(L)
 
     led = L.load()
     n = L.sync(led)
+    data.update(lastReviewed=c2, reviewedAt='2026-10-24T13:00:00Z')  # a second review, after the other reviewer's comments
+    with open(state, 'w') as f:
+        json.dump(data, f)
+    L.sync(led); L.sync(led)
     app = led['runs'].get('acme-web:claude_offer-check', {})
     kit = led['runs'].get('acme-api:claude_kit-branch', {})
     checks = [
@@ -68,14 +95,16 @@ def main():
     threads = {('acme/web', 172): [
         thread('fp-fixed', 'lib/a.ts', 40, [('author', 'finding'), ('author', '✅ Addressed in 1234567')], resolved=True),
         thread('fp-declined', 'lib/b.ts', 10, [('author', 'finding'), ('author', 'design.md allows a toast here')]),
-        thread(None, 'lib/c.ts', 200, [('coderabbitai', 'Missing log. Return value hides the error.')], fixed=True),
+        thread(None, 'lib/c.ts', 200, [('coderabbitai', 'Missing log. Return value hides the error.')], fixed=True, on=c2),
+        thread(None, 'lib/c.ts', 223, [('coderabbitai', 'New since the review.')], fixed=True, on=c2),
+        thread(None, 'lib/c.ts', 90, [('coderabbitai', 'On a commit nobody has.')], fixed=True, on='0' * 40),
         thread(None, 'lib/a.ts', 45, [('coderabbitai', 'Same voice issue.')], fixed=True),
         thread(None, 'lib/d.ts', 5, [('gemini-code-assist', 'Style nit.'), ('author', 'No: house style.')]),
         thread(None, 'lib/e.ts', 7, [('author', '1. posted before the marker'), ('author', 'Addressed in 89abcde')], fixed=True),
         thread(None, 'lib/f.ts', 3, [('coderabbitai', '**<picture><img src="x"></picture> Minor** · **Data Integrity & Integration** · **Quick win** <details><summary>Supported by static analysis</summary>**Script executed in the sandbox**</details> **Guard the empty list before reading it.** The loop')]),
     ]}
     prs = {'acme-web': {'number': 172, 'state': 'MERGED', 'url': 'u'}, 'acme-api': {'number': 9, 'state': 'OPEN', 'url': 'v'}}
-    done = L.settle(led, pr_fn=lambda repo, run: prs.get(repo), threads_fn=lambda repo, pr: threads.get((repo, pr), []))
+    done = L.settle(led, pr_fn=lambda repo, run: prs.get(repo), threads_fn=lambda repo, pr: threads.get((repo, pr), []), reviews_fn=lambda repo, pr: [])
     fs = app['findings']
     others = app.get('settled', {}).get('others', [])
     checks += [
@@ -83,13 +112,44 @@ def main():
         ('our thread with "Addressed in" is fixed', fs['fp-fixed'].get('outcome') == 'fixed'),
         ('our thread with a reply and no fix is declined', fs['fp-declined'].get('outcome') == 'declined'),
         ('a status set in the state wins over the thread', fs['fp-dismissed'].get('outcome') == 'declined'),
-        ('four other-reviewer threads recorded', len(others) == 4),
+        ('every other-reviewer thread is recorded', len(others) == 6),
         ('an old post without a marker is matched by its thread id', fs['fp-old-post'].get('outcome') == 'fixed'),
         ("a CodeRabbit title is its bold line", any(o['title'] == 'Guard the empty list before reading it.' for o in others)),
         ('a fixed bot thread near our site is not a miss', any(o['path'] == 'lib/a.ts' and o['nearOurs'] for o in others)),
         ('a fixed bot thread away from ours is a miss', any(o['path'] == 'lib/c.ts' and not o['nearOurs'] and o['outcome'] == 'fixed' for o in others)),
         ('a miss beside a refuted candidate is marked', any(o['path'] == 'lib/c.ts' and o['nearRefuted'] for o in others)
          and not any(o['path'] == 'lib/d.ts' and o['nearRefuted'] for o in others)),
+    ]
+
+    read = {o['line']: o.get('alreadyRead', 'unset') for o in others if o['path'] == 'lib/c.ts'}
+    runs = [{'commit': c1, 'at': '2026-10-24T10:00:00Z'}]
+    t = lambda line, **kw: thread(None, 'lib/c.ts', line, [('bot', 'x')], on=c2, **kw)
+    left = t(202); left['raisedOn']['side'] = 'LEFT'
+    checks += [
+        ('sync keeps every commit a review named, once', [p['commit'] for p in app['reviewed']] == [c1, c2]),
+        ('code a review had read is marked, though its line moved', read[200] is True),
+        ('code added after the review is not, though a later review read it', read[223] is False),
+        ('a commit that cannot be had is unknown', read[90] is None),
+        ('a line that says little is judged with its neighbours', L.already_read(web, t(224), runs) is False),
+        ('a thread on a deleted line is unknown', L.already_read(web, left, runs) is None),
+        ('a run with no recorded commit is unknown', L.already_read(web, t(202), []) is None),
+        ('a missing reviewed commit leaves it unknown', L.already_read(web, t(223), runs + [{'commit': 'f' * 40, 'at': None}]) is None),
+        ('no local repo is unknown', L.already_read(None, t(202), runs) is None),
+    ]
+    # A run settled before alreadyRead existed is read once more, keeps its settle date, and survives a failed lookup.
+    s = app['settled']
+    s['at'] = '2026-10-25T00:00:00+00:00'
+    for o in others:
+        o.pop('alreadyRead', None)
+    again = lambda pr_fn: L.settle(led, pr_fn=pr_fn, threads_fn=lambda repo, pr: threads.get((repo, pr), []), reviews_fn=lambda repo, pr: [])
+    again(lambda repo, run: None)
+    kept = app['settled'] is s
+    redone = again(lambda repo, run: prs.get(repo)), again(lambda repo, run: prs.get(repo))
+    checks += [
+        ('a failed lookup keeps the earlier outcome', kept),
+        ('an older settled run is read once more, then left alone', redone == (1, 0)),
+        ('reading it again keeps its settle date', app['settled']['at'] == '2026-10-25T00:00:00+00:00'
+         and any(o.get('alreadyRead') is True for o in app['settled']['others'])),
     ]
 
     L.save(led)
@@ -100,6 +160,7 @@ def main():
     checks += [
         ('report counts outcomes', r['outcomes'].get('fixed') == 3 and r['outcomes'].get('declined') == 2),
         ('report lists exactly one miss', len(r['misses']) == 1 and 'lib/c.ts:200' in r['misses'][0]),
+        ('report counts the rest apart', (r['notReadYet'], r['readUnknown']) == (1, 1)),
         ('report scores finders', r['byFinder'].get('Standards', {}).get('declined') == 1 and r['byFinder'].get('Claims', {}).get('fixed') == 1),
         ('report groups by skill version', r['byVersion'].get('8', {}).get('misses') == 1),
         ('report counts settled PRs since the last note', r['settledSinceLastNote'] == 1),
