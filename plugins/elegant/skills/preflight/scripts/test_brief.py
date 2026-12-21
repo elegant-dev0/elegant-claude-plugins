@@ -52,6 +52,7 @@ def main():
         'lib/old-name.ts': 'export const renamedConst = 1\n' + 'const filler = 0\n' * 20,
         'notes/例.md': 'x\n',
         'lib/a b.ts': 'export const spaceBase = 1\n', 'lib/t\tb.ts': 'export const tabBase = 1\n',
+        'lib/c d\te.ts': 'export const bothBase = 1\n',
         '.gitattributes': 'gen/*.ts linguist-generated\n',
         'REVIEW.md': '# Review rules\n\n## Never flag\n\n'
                      '- `**` · Everything rule. · 2026-10-23\n'
@@ -69,7 +70,8 @@ def main():
                 'lib/función.ts': 'export const accentedThing = 1\n',
                 'notes/例.md': 'y\n',
                 'lib/a b.ts': 'export const spaceBase = 1\nexport const spacedThing = 2\n',
-                'lib/t\tb.ts': 'export const tabBase = 1\nexport const tabbedThing = 2\n'})
+                'lib/t\tb.ts': 'export const tabBase = 1\nexport const tabbedThing = 2\n',
+                'lib/c d\te.ts': 'export const bothBase = 1\nexport const bothThing = 2\n'})
     os.remove(os.path.join(app, 'lib/gone.ts'))
     g(app, 'mv', 'lib/old-name.ts', 'lib/new-name.ts')
     with open(os.path.join(app, 'lib/new-name.ts'), 'a') as f:
@@ -131,6 +133,7 @@ def main():
         # git ends a ---/+++ header with a tab when the path has a space, and quotes a path with a tab.
         ('a path with a space: its names are found', '### `spacedThing` (changed in lib/a b.ts)' in funcs),
         ('a path with a tab: its names are found', '### `tabbedThing` (changed in lib/t\tb.ts)' in funcs),
+        ('a path with a space and a tab: its names are found', '### `bothThing` (changed in lib/c d\te.ts)' in funcs),
         ('changed files: a rename is its new path', '- lib/new-name.ts' in changed and '=>' not in changed),
     ]
 

@@ -79,13 +79,16 @@ def push(d, mine):
     ok, ahead = git(d, 'rev-list', '--count', '@{u}..HEAD')
     if ok and ahead == '0':
         return {'pushed': False}
-    # What a push would change: the tree from where HEAD left the upstream to HEAD. A tree diff, not a commit log, so an
-    # edit made while resolving a merge counts, and with renames off a file moved into the folder shows where it came from.
+    # What a push would send, two ways. The tree diff from where HEAD left the upstream shows the net change, including
+    # one a merge made by dropping the upstream's side. The log shows what each commit touched, so an edit a later
+    # commit reverted counts too: the push would still publish it. -c lists a merge's files only where it differs from
+    # every parent, so merging the upstream in is not a change. Renames off: a file moved into the folder shows its old path.
     ok2, names = git(d, 'diff', '--name-only', '--no-renames', '@{u}...HEAD')
-    if not (ok and ok2):
-        return {'pushed': False, 'error': f'could not tell what a push would send: {names if not ok2 else ahead}'}
+    ok3, touched = git(d, 'log', '-c', '--format=', '--name-only', '--no-renames', '@{u}..HEAD')
+    if not (ok and ok2 and ok3):
+        return {'pushed': False, 'error': f'could not tell what a push would send: {ahead if not ok else names if not ok2 else touched}'}
     folder = os.path.relpath(mine, d).replace(os.sep, '/') + '/'
-    others = sorted({n for n in names.splitlines() if n and not n.startswith(folder)})
+    others = sorted({n for n in (names + '\n' + touched).splitlines() if n and not n.startswith(folder)})
     if others:
         return {'pushed': False, 'error': 'the profile clone has unpushed commits that change ' + ', '.join(others[:5])
                 + ': push those through a PR, then the results go with the next sync'}

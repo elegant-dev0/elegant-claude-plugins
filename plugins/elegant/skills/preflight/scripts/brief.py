@@ -82,8 +82,11 @@ def header_path(rest, prefix):
     """The path in a ---/+++ header, minus its a/ or b/ prefix; None for /dev/null.
 
     Git appends a tab to a path with a space in it, and quotes a path with a tab, quote, backslash or
-    control character C-style ("b/t\\tb.py"), even with core.quotePath off.
+    control character C-style ("b/t\\tb.py"), even with core.quotePath off. A path with both gets both: the
+    tab comes after the closing quote, so it goes first. A tab in the path itself is always quoted.
     """
+    if rest.endswith('\t'):
+        rest = rest[:-1]
     if rest.startswith('"') and rest.endswith('"') and len(rest) > 1:
         out, i, s = bytearray(), 0, rest[1:-1]
         while i < len(s):
@@ -98,8 +101,6 @@ def header_path(rest, prefix):
             else:
                 out += s[i].encode(); i += 1
         rest = out.decode('utf-8', 'replace')
-    elif rest.endswith('\t'):
-        rest = rest[:-1]
     return rest[len(prefix):] if rest.startswith(prefix) else None
 
 

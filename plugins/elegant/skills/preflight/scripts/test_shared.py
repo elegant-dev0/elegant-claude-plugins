@@ -160,9 +160,30 @@ def main():
     def rename_in(d):  # checks.md moved into this reviewer's results folder
         os.makedirs(os.path.join(d, 'results', 'fred'))
         git(d, 'mv', 'checks.md', 'results/fred/checks.md'); git(d, 'commit', '-qm', 'move')
+
+    def edit_then_revert(d):  # no net change, but both commits would be pushed
+        with open(os.path.join(d, 'checks.md'), 'a') as f:
+            f.write('- a private rule, taken back\n')
+        git(d, 'commit', '-qam', 'edit'); git(d, 'revert', '--no-edit', 'HEAD')
+
+    def merge_upstream(d):  # a results commit, then the upstream's own checks.md change merged in: nothing to hold
+        os.makedirs(os.path.join(d, 'results', 'hana'))
+        with open(os.path.join(d, 'results', 'hana', 'a.json'), 'w') as f:
+            f.write('{}\n')
+        git(d, 'add', '-A'); git(d, 'commit', '-qm', 'hana results')
+        git(seed, 'pull', '-q', 'origin', 'main')
+        with open(os.path.join(seed, 'checks.md'), 'a') as f:
+            f.write('- a rule that went through a PR\n')
+        git(seed, 'commit', '-qam', 'reviewed rule'); git(seed, 'push', '-q', 'origin', 'main')
+        git(d, 'fetch', '-q'); git(d, 'merge', '-q', '--no-edit', 'origin/main')
+    reverted, moved_v = blocked('gina', edit_then_revert)
     merged, moved_m = blocked('erin', merge_edit)
     renamed, moved_r = blocked('fred', rename_in)
+    upstream, moved_u = blocked('hana', merge_upstream)
     checks += [
+        ('an edit a later commit reverted still stops the push', reverted.get('pushed') is False
+         and 'checks.md' in reverted.get('error', '') and not moved_v),
+        ("merging the upstream's own changes in does not stop the push", upstream.get('pushed') is True and moved_u),
         ('an edit made inside a merge commit stops the push', merged.get('pushed') is False
          and 'checks.md' in merged.get('error', '') and not moved_m),
         ('a file renamed into the results folder stops the push, naming where it came from', renamed.get('pushed') is False

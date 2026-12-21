@@ -246,6 +246,34 @@ def main():
                    [n['text'] for n in both['notes']][-2:] == ['from another session', 'from this session']
                    and both['runs']['acme-api:claude_kit-branch'].get('pr') == 9 and both['runs']['acme-web:claude_offer-check']['pr'] == 173))
 
+    # Both change the same run: sync's new review and settle's outcomes are both kept, whichever saves last.
+    def overlap(sync_last):
+        key, copy = 'acme-web:overlap', lambda x: json.loads(json.dumps(x))
+        start = {'version': 1, 'notes': [], 'runs': {key: {'repo': 'acme-web', 'lastReviewed': 'aaa', 'reviewed': [{'commit': 'aaa', 'at': '1'}],
+                 'findings': {'f1': {'status': 'open'}, 'f2': {'status': 'open'}}}}}
+        L.save(copy(start))
+        s, t = copy(start), copy(start)  # as sync and as settle loaded it
+        run = s['runs'][key]
+        run['lastReviewed'] = 'bbb'; run['reviewed'].append({'commit': 'bbb', 'at': '2'})
+        run['findings']['f1']['status'] = 'declined'; run['findings']['f3'] = {'status': 'open'}
+        run = t['runs'][key]
+        run['settled'] = {'prState': 'MERGED', 'others': []}
+        for f in run['findings'].values():
+            f.update(thread='fixed', outcome='fixed')
+        for led in ((t, s) if sync_last else (s, t)):
+            L.save(led, start)
+        return L.load()['runs'][key]
+    held = L.load()
+    results = [overlap(True), overlap(False)]
+    L.save(held)
+    checks += [
+        ('overlapping sync and settle of one run keep the new review and the outcomes', all(
+            r['lastReviewed'] == 'bbb' and [p['commit'] for p in r['reviewed']] == ['aaa', 'bbb'] and r.get('settled', {}).get('prState') == 'MERGED'
+            and sorted(r['findings']) == ['f1', 'f2', 'f3'] and r['findings']['f2'].get('outcome') == 'fixed' for r in results)),
+        ("a merged finding's outcome follows its new status", all(
+            r['findings']['f1'].get('status') == 'declined' and r['findings']['f1'].get('outcome') == 'declined' for r in results)),
+    ]
+
     # Two saves that both read the file before either replaces it. A pauses between its read and its replace until
     # B has saved (or 3s pass: with the lock, B cannot save until A is done). Without the lock, A then writes over B's note.
     racer = os.path.join(T, 'racer.py')

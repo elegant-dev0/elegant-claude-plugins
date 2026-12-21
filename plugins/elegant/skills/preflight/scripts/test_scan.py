@@ -148,6 +148,14 @@ def main():
     code, out = run(repo, '--base', base, '--head', head, env=genv)
     ok('git show failing: non-zero exit, no JSON', code != 0 and isinstance(out, str) and 'git show' in out, (code, str(out)[:200]))
 
+    # The same for a name git reads as a pathspec: ls-tree must look for that exact file.
+    odd = ':(literal)demo.sh'
+    write(repo, {odd: 'echo hi\n'})
+    ohead = commit(repo, 'odd name')
+    code, out = run(repo, '--base', head, '--head', ohead, env=genv)
+    ok('git show failing on a pathspec-like name: non-zero exit, no JSON', code != 0 and isinstance(out, str) and odd in out, (code, str(out)[:200]))
+    g(repo, 'reset', '-q', '--hard', head)
+
     # gitleaks: exit 1 is findings only with a report; without one it is a failure.
     tool(os.path.join(T, 'bunbin'), 'bun', FAKE_BUN)
     lkdir = os.path.join(T, 'leakbin')

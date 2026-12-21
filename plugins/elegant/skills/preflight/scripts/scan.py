@@ -85,7 +85,7 @@ def main():
         if code == 0:
             return out
         # Only a path with no blob at head reads as empty: absent there, or a submodule (gitlink).
-        entry = git('ls-tree', '-z', head, '--', p).split('\0')[0]
+        entry = git('ls-tree', '-z', head, '--', f':(literal){p}').split('\0')[0]
         if not entry or entry.split(' ', 2)[1:2] == ['commit']:
             return ''
         sys.exit(f'scan.py: git show {head}:{p} failed (exit {code}): {err.strip()[:300]}')

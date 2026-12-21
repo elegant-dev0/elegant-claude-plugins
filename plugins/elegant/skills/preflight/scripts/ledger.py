@@ -67,9 +67,29 @@ def load():
     return {'version': 1, 'runs': {}, 'notes': []}
 
 
+def merge_run(disk, mine, base):
+    """One run changed here and maybe by another command since `base` was loaded: field by field, and finding by
+    finding, a value this command left alone takes the file's. `settled` is one field, since its parts describe one
+    reading of the PR. `reviewed` keeps every commit either side named, and an outcome is worked out again, because its
+    status and thread can come from different sides."""
+    def pick(d, m, b):
+        return {**d, **{k: v for k, v in m.items() if k not in b or v != b[k]}}
+    out = pick(disk, mine, base)
+    fs = [r.get('findings') or {} for r in (disk, mine, base)]
+    out['findings'] = {i: pick(*(f.get(i, {}) for f in fs)) for i in [*fs[0], *(i for i in fs[1] if i not in fs[0])]}
+    for f in out['findings'].values():
+        if 'outcome' in f and 'status' in f:
+            f['outcome'] = outcome_of(f)
+    if 'reviewed' in out:
+        out['reviewed'] = list({p['commit']: p for r in (mine, disk) for p in r.get('reviewed') or []}.values())
+        out['reviewed'].sort(key=lambda p: p.get('at') or '')
+    return out
+
+
 def save(led, base=None):
     """Write the ledger. With `base`, the ledger as this command loaded it, what another command saved meanwhile is
-    kept: a run this command left as it loaded it takes the file's copy, and the file's notes come first.
+    kept: a run this command left as it loaded it takes the file's copy, a run both changed is merged (merge_run), and
+    the file's notes come first.
     A lock file beside the ledger holds read, merge and replace together, so two saves at once cannot both read the
     old file and the second drop the first's changes. flock is POSIX: macOS and Linux, not Windows."""
     os.makedirs(os.path.dirname(LEDGER), exist_ok=True)
@@ -77,7 +97,8 @@ def save(led, base=None):
         fcntl.flock(lock, fcntl.LOCK_EX)  # released when the file closes
         if base is not None:
             disk = load()
-            runs = {**disk['runs'], **{k: r for k, r in led['runs'].items() if r != base['runs'].get(k)}}
+            runs = {**disk['runs'], **{k: merge_run(disk['runs'].get(k, {}), r, base['runs'].get(k, {}))
+                                       for k, r in led['runs'].items() if r != base['runs'].get(k)}}
             led.update(disk, runs=runs, notes=disk['notes'] + [n for n in led['notes'] if n not in base['notes']])
         tmp = f'{LEDGER}.{os.getpid()}.tmp'
         with open(tmp, 'w') as f:
