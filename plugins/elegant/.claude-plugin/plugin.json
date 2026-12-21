@@ -1,6 +1,6 @@
 {
   "name": "elegant",
-  "version": "1.7.0",
+  "version": "1.7.1",
   "description": "Code Preflight: a pre-push and pre-merge code review that checks every finding against the code before it reports it, plus a PR gate and a ledger that scores the review on real PRs.",
   "author": { "name": "Elegant Labs" },
   "repository": "https://github.com/elegant-dev0/elegant-claude-plugins",
