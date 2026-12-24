@@ -21,7 +21,7 @@ Built from 2,900 bot findings on 615 PRs across five repos and the author's repl
 cd <repo root> && mkdir -p /tmp/preflight-probes && python3 "$SKILL_DIR/scripts/scope.py" [--mode full|push|spec] [--commits-only] [--base REF] [--offline] [FILE ...] | tee /tmp/preflight-probes/scope-<repo root folder name>.json
 ```
 
-The saved copy is for `context.py` (Step 2). The scripts act on the current directory, so run them from the repo root. `--offline` skips `git fetch` and the `gh` PR lookup. Without a PR, use the PR title and body the user gives you, or the commit messages.
+The saved copy is for `context.py` (Step 2). The scripts act on the current directory, so run them from the repo root. `--offline` skips `git fetch`, the `gh` PR lookup and the question to GitHub whether a repo has moved; then pass `--offline` to `brief.py` too. Without a PR, use the PR title and body the user gives you, or the commit messages.
 
 It prints JSON:
 - the repo, and literal `head` and `base` SHAs;
@@ -35,6 +35,7 @@ It prints JSON:
 
 How to use it:
 - **No profile** (`profile` is null): say so in one line, and review with the defaults.
+- **Profile out of date** (`profileOutdated` is set): the repo was renamed or moved since the profile was written. The review and the gate still work, by asking GitHub each time. Give the user the fix it names, in one line. Until it is made, a moved repo can also print no profile, and pass the gate: in a fresh clone under its new name, with `--offline`, or, for the review, while `gh` is signed out.
 - **Use the literal SHAs** in every later command and every subagent prompt. Shell variables do not survive between tool calls.
 - **Uncommitted work is reviewed by default.** Say so in one line. Pass `--commits-only` when the user wants only what is committed.
 - **Mode:** `push` when an earlier review of this branch counts as a baseline (`noBaseline` says why one does not), `spec` when only specs, ADRs or docs changed, and `full` otherwise. The user's words win; "quick review" means quick mode (Step 3).
@@ -58,7 +59,7 @@ Run the scanners and the brief first: they take seconds, and the finders start f
   - It runs `bun audit` when dependencies changed.
   - Each hit is a candidate. It goes to Step 4 like any other, and is never reported unverified.
   - Name the scanners that were missing, and any that `scan.py` marks `failed`, on the report's Scanners line. A failed scanner is not a clean result.
-- **Brief:** `python3 "$SKILL_DIR/scripts/brief.py" --base <base> --head <head> [--working-tree]`. In about two seconds it writes the groundwork every finder would otherwise redo, and prints its path:
+- **Brief:** `python3 "$SKILL_DIR/scripts/brief.py" --base <base> --head <head> [--working-tree] [--offline]`. In about two seconds it writes the groundwork every finder would otherwise redo, and prints its path:
   - the changed functions, types and constants, with their callers and tests;
   - where the changed names, env vars, routes and keys appear in the other repos' main branch;
   - the `REVIEW.md` lines whose globs match the changed paths;

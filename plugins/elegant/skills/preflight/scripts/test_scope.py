@@ -125,6 +125,39 @@ def main():
         ok(f'finders {found} is no baseline', s.get('increment') is None and s.get('mode') == 'full'
            and 'names no Preflight finder' in (s.get('noBaseline') or ''), {k: s.get(k) for k in ('mode', 'increment', 'noBaseline')})
 
+    # The profile has this repo under the name it had before it moved: say so, and still use the profile.
+    os.makedirs(os.path.join(T, 'profiles', 'p'))
+    with open(os.path.join(T, 'profiles', 'p', 'profile.json'), 'w') as f:
+        json.dump({'name': 'p', 'repos': {'app': {'github': 'acme/app'}}}, f)
+    os.makedirs(os.path.join(T, 'bin'))
+    with open(os.path.join(T, 'bin', 'gh'), 'w') as f:
+        f.write('#!/bin/sh\n[ "$1 $2" = "api repos/acme/app" ] && echo neworg/site && exit 0\nexit 1\n')
+    os.chmod(os.path.join(T, 'bin', 'gh'), 0o755)
+    os.environ['PATH'] = os.path.join(T, 'bin') + os.pathsep + os.environ['PATH']
+    g(repo, 'remote', 'add', 'origin', 'https://github.com/neworg/site.git')
+    online = lambda: json.loads(subprocess.run([sys.executable, SCOPE, '--base', 'main'], cwd=repo, capture_output=True, text=True).stdout or '{}')
+    s = online()
+    ok('a moved repo keeps its profile, and the profile is called outdated', s.get('profile') == 'p' and s.get('github') == 'neworg/site'
+       and 'neworg/site' in (s.get('profileOutdated') or '') and 'formerly' in s['profileOutdated'], {k: s.get(k) for k in ('profile', 'github', 'profileOutdated')})
+    log = os.path.join(T, 'gh-calls')
+    with open(os.path.join(T, 'bin', 'gh')) as f:
+        script = f.read()
+    with open(os.path.join(T, 'bin', 'gh'), 'w') as f:
+        f.write(script.replace('#!/bin/sh\n', f'#!/bin/sh\necho "$@" >> "{log}"\n'))
+    subprocess.run([sys.executable, SCOPE, '--base', 'main', '--offline'], cwd=repo, capture_output=True, text=True)
+    sp = os.path.join(T, 'offline.json')
+    off = subprocess.run([sys.executable, SCOPE, '--base', 'main', '--offline'], cwd=repo, capture_output=True, text=True).stdout
+    with open(sp, 'w') as f:
+        f.write(off)
+    here = os.path.dirname(os.path.abspath(SCOPE))
+    made = [subprocess.run([sys.executable, os.path.join(here, 'brief.py'), '--base', json.loads(off)['base'], '--head', json.loads(off)['head'], '--offline', '--out', os.path.join(T, 'brief.md')],
+                           cwd=repo, capture_output=True, text=True).returncode,
+            subprocess.run([sys.executable, os.path.join(here, 'context.py'), '--scope', sp, '--brief', os.path.join(T, 'brief.md')], cwd=repo, capture_output=True, text=True).returncode]
+    ok('--offline asks GitHub nothing, nor do the brief and the context after it', made == [0, 0] and not os.path.exists(log), made)
+    g(repo, 'remote', 'set-url', 'origin', 'https://github.com/acme/app.git')
+    s = online()
+    ok('a repo under its listed name is not', s.get('profile') == 'p' and s.get('profileOutdated') is None, s.get('profileOutdated'))
+
     shutil.rmtree(T, ignore_errors=True)
     print('all passed' if not fails else f'{len(fails)} failed')
     sys.exit(1 if fails else 0)

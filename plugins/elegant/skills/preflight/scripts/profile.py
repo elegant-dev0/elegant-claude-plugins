@@ -5,17 +5,20 @@ so a private profile never has to live in the plugin. A name found in both is ta
 PREFLIGHT_PROFILES (folders joined by the OS path separator) replaces both, for tests.
 
 A profile is a folder <profiles>/<name>/:
-- profile.json: its repos (GitHub slug, folder, generated paths), extra generated globs, signal
-  patterns, whether the gate holds `gh pr create` and `git push` to an open PR in its repos, and whether the team shares
+- profile.json: its repos (GitHub slug, a list of the slugs it had before under "formerly", folder, generated paths), extra
+  generated globs, signal patterns, whether the gate holds `gh pr create` and `git push` to an open PR in its repos, and whether the team shares
   review results through the profile's own repo ("sharedResults", see shared.py);
 - repos.md: notes per repo (guidance files, gates, mirrors), under "## <repo>" headings;
 - checks.md: extra checks per repo, the same way;
 - never-flag.md: what not to report, the same way, plus "## All repos".
 
+Take a slug out of "formerly" once a new repo uses that name and has no entry of its own: a name alone cannot tell a
+checkout of the new repo from an old clone of the moved one.
+
 A repo with no profile gets the defaults: guidance from its own rules files (AGENTS.md, CLAUDE.md, CONTRIBUTING, other tools' rules),
 generated files from lockfiles and .gitattributes, no sibling repos, and no PR gate.
 """
-import glob, json, os, re, subprocess
+import functools, glob, json, os, re, subprocess
 from collections import namedtuple
 
 SKILL_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -78,30 +81,66 @@ def load_all():
     return out
 
 
-def detect(root):
-    """The profile and repo entry for the checkout at root, matched by GitHub slug in any profile, then by name."""
+def slugs(entry):
+    """Every GitHub name a repo has had, in lower case: the one it has now, and those from before a move ("formerly")."""
+    old = entry.get('formerly') or []
+    return {str(s).lower() for s in [entry.get('github'), *([old] if isinstance(old, str) else old)] if s}
+
+
+def has_slug(entry, slug):
+    return bool(slug) and slug.lower() in slugs(entry)
+
+
+@functools.lru_cache(maxsize=None)
+def current_slug(slug):
+    """The name GitHub has for `slug` now: it answers for a renamed or transferred repo with the new one.
+    None when it can't say (gh missing or signed out, offline, no such repo)."""
+    try:
+        r = subprocess.run(['gh', 'api', f'repos/{slug}', '--jq', '.full_name'], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return r.stdout.strip() or None if r.returncode == 0 else None
+
+
+def moved(root, slug):
+    """The profile repo that `slug`, a name no profile lists, is the new name of. None when there is none.
+    GitHub is asked only about a profile repo whose name or folder is this checkout's main folder or the slug's own
+    name, so a checkout that looks like no profile's repo costs no call: a renamed repo cloned under its new name is not
+    recognized until the profile lists that name. With no root, only the slug's own name counts."""
+    if not slug:
+        return None
+    looks = {slug.split('/')[-1]}
+    if root:
+        looks.add(os.path.basename(os.path.dirname(git(root, 'rev-parse', '--path-format=absolute', '--git-common-dir'))))
+    for p in load_all():
+        for name, r in p.get('repos', {}).items():
+            if r.get('github') and not has_slug(r, slug) and looks & {name, r.get('folder')} \
+                    and (current_slug(r['github']) or '').lower() == slug.lower():
+                return Match(p, name, r, slug)
+    return None
+
+
+def detect(root, ask=True):
+    """The profile and repo entry for the checkout at root, matched by GitHub slug in any profile, then by name, then
+    by asking GitHub whether a profile's repo moved here (not when `ask` is false)."""
     origin = git(root, 'remote', 'get-url', 'origin')
     slug = slug_of(origin)
     from_origin = re.sub(r'\.git$', '', origin.rstrip('/').rsplit('/', 1)[-1]) if origin else ''
     folder = os.path.basename(os.path.abspath(root))
-    profiles = load_all()
-    for p in profiles:
-        for name, r in p.get('repos', {}).items():
-            if slug and (r.get('github') or '').lower() == slug.lower():
-                return Match(p, name, r, slug)
-    for p in profiles:
+    hit = by_slug(slug)
+    if hit:
+        return hit
+    for p in load_all():
         for name, r in p.get('repos', {}).items():
             if from_origin in (name, r.get('folder')) or (not slug and folder in (name, r.get('folder'))):
                 return Match(p, name, r, slug or r.get('github'))
-    return Match(None, from_origin or folder, {}, slug)
+    return (moved(root, slug) if ask else None) or Match(None, from_origin or folder, {}, slug)
 
 
 def by_slug(slug):
-    for p in load_all():
-        for name, r in p.get('repos', {}).items():
-            if (r.get('github') or '').lower() == (slug or '').lower():
-                return Match(p, name, r, r['github'])
-    return None
+    """The repo with this GitHub name. A repo that has it now wins over one that had it before."""
+    hits = [Match(p, name, r, r.get('github') or slug) for p in load_all() for name, r in p.get('repos', {}).items() if has_slug(r, slug)]
+    return next((m for m in hits if m.github.lower() == slug.lower()), hits[0] if hits else None)
 
 
 def gated(match):

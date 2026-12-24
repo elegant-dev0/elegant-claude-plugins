@@ -228,6 +228,64 @@ def main():
         ('a rate counts findings with no outcome beside it', L.rate({'fixed': 3, 'declined': 1, 'open': 2}) == '3/4 fixed, 2 no outcome'
          and L.rate({'open': 2}) == 'no outcomes yet, 2 no outcome'),
     ]
+    # A thread the author declined and then resolved is declined, for ours and for another reviewer's.
+    from threads import declined
+    says = lambda *replies: declined(['the finding', *replies])
+    checks += [
+        ('a reply that turns the finding down is a decline', all(map(says, (
+            'Not changed. The caller checks it.', 'Declined: exotic.', '[✈️ Preflight] Declined. The rule allows it.',
+            '**Leaving this as is.** One caller.', 'The link is broken, but not fixed in this PR.', "I could not reproduce it, so I'm leaving the code as it is.")))),
+        ('a fix is not, also when the rest is declined or the decline came first', not any((says('Fixed in abc1234; not changed in b.ts.'),
+            says('Fixed. The handoff now waits.', 'Not changed in code for the other path.'), says('Not changed.', 'Changed after all in abc1234.'),
+            says('Good catch, done.'), says(), says('Partly fixed: a.ts now waits. Leaving the rest as is.'), says('Good catch, fixed a.ts; b.ts not changed here.'),
+            says('Not changed.', 'Done in abc1234.'), says('Not changed.', 'Good point, changed in abc1234.'), says('Not changed.', "You're right, fixed now.")))),
+        ('naming a commit in a decline does not make it a fix', all(map(says, ('Not changed in abc1234, the caller checks it.', 'Not fixed in abc1234.',
+            "Skipped: this file wasn't changed in abc1234.", 'By design: this was changed in 3f2a9b1 to support retries.', 'Not changed. The copy is changed in feedback form only.')))),
+        ("a bot's long answer cannot turn a decline into a fix", says('Not changed. It is read once.', '<!-- x --> Analysis. ' + 'x ' * 300 + 'fixed in abc1234')),
+        ('declined and resolved is declined', L.thread_outcome({'declinedMark': True, 'isResolved': True, 'isOutdated': True, 'comments': [1, 2]}) == 'declined'),
+    ]
+
+    # A PR settled by the older reading is read once more; one with nothing it could have got wrong is not.
+    reread = {'runs': {}}
+    for pr, outcome in ((1, 'fixed'), (2, 'no-reply')):
+        reread['runs'][f'r:{pr}'] = {'repo': 'r', 'github': 'o/r', 'pr': pr, 'repoRoot': T, 'stateFile': f's{pr}', 'findings': {}, 'settled': {
+            'prState': 'MERGED', 'at': 'then', 'others': [{'by': 'bot', 'path': 'a.ts', 'line': 3, 'title': 'x', 'outcome': outcome, 'nearOurs': True}]}}
+    turned = [{**thread(None, 'a.ts', 3, [('bot', 'x'), ('author', 'Declined.')], resolved=True), 'declinedMark': True}]
+    pass_ = lambda: L.settle(reread, pr_fn=lambda repo, run: {'number': run['pr'], 'state': 'MERGED'}, threads_fn=lambda repo, pr: turned, reviews_fn=lambda repo, pr: [])
+    twice = (pass_(), pass_())
+    checks.append(('a PR settled before declines were read is read once more, and only if it called something fixed',
+                   twice == (1, 0) and reread['runs']['r:1']['settled']['others'][0]['outcome'] == 'declined'))
+
+    # A repo that moved has each review in the ledger under two names, read from one state file.
+    two = {'runs': {'new:b': {'stateFile': 's', 'reviewedAt': '2', 'findings': {}}, 'old:b': {'stateFile': 's', 'reviewedAt': '2', 'findings': {}, 'settled': {'prState': 'MERGED'}},
+                    'x': {'findings': {}}, 'y': {'findings': {}}}}
+    checks.append(('a review recorded under two repo names counts once, as settled; runs with no state file all count',
+                   [r.get('settled') is not None for r in L.once(two['runs'].values())] == [True, False, False]))
+
+    later = {**two['runs']['new:b'], 'reviewedAt': '3'}
+    checks.append(('a later review is not hidden by the settled copy', L.once([later, two['runs']['old:b']]) == [later]))
+
+    # One PR whose threads can't be read does not lose the others.
+    def flaky(repo, pr):
+        if pr == 1:
+            raise SystemExit('gh api failed: HTTP 502')
+        return []
+    some = {'runs': {f'r:{n}': {'repo': 'r', 'github': 'o/r', 'pr': n, 'stateFile': f'f{n}', 'findings': {}} for n in (1, 2)}}
+    got = L.settle(some, pr_fn=lambda repo, run: {'number': run['pr'], 'state': 'MERGED'}, threads_fn=flaky, reviews_fn=lambda repo, pr: [])
+    checks.append(('a failed read skips that PR and leaves it for next time', got == 1 and 'settled' not in some['runs']['r:1'] and 'settled' in some['runs']['r:2']))
+
+    reads = []
+    both = {'runs': {k: {'repo': k, 'github': 'o/r', 'pr': 5, 'stateFile': 's', 'reviewedAt': at, 'findings': {}} for k, at in (('old', '1'), ('new', '2'))}, 'notes': []}
+    L.settle(both, pr_fn=lambda repo, run: reads.append(repo) or {'number': 5, 'state': 'MERGED'}, threads_fn=lambda repo, pr: [], reviews_fn=lambda repo, pr: [])
+    checks.append(('settle reads such a PR once, and the report counts one review', reads == ['new'] and L.report(both)['reviews'] == 1))
+
+    # --help and an unknown flag write nothing and settle nothing.
+    before = open(os.environ['PREFLIGHT_LEDGER']).read()
+    asked = [subprocess.run([sys.executable, LEDGER_PY, *a], capture_output=True, text=True)
+             for a in (('settle', '--help'), ('sync', '-h'), ('report', '--help'), ('note', '--help'), ('--help',), ('settle', '--dry-run'), ('note', '--dry-run', 'text'))]
+    checks.append(('--help prints the usage and does nothing else; so does a flag it does not know',
+                   [a.returncode for a in asked] == [0] * 5 + [2, 2] and all(a.stdout.strip().startswith('The review ledger') for a in asked)
+                   and open(os.environ['PREFLIGHT_LEDGER']).read() == before))
     out = subprocess.run([sys.executable, LEDGER_PY, 'report'], capture_output=True, text=True)
     checks.append(('report prints', out.returncode == 0 and 'Misses' in out.stdout and '1 PRs settled' in out.stdout))
     subprocess.run([sys.executable, LEDGER_PY, 'note', 'v9: test'], capture_output=True, text=True)
@@ -332,6 +390,31 @@ if who == 'B':
     checks.append(('a different repo with the same name and branch is never merged into this one',
                    mixed.get('github') == 'acme/web' and 'fp-elsewhere' not in mixed['findings']
                    and apart.get('github') == 'someone/web' and list(apart.get('findings', {})) == ['fp-elsewhere']))
+
+    # The repo was renamed and so was its local folder: one review, under the profile's name for it.
+    os.makedirs(os.path.join(T, 'renamed', 'p'))
+    with open(os.path.join(T, 'renamed', 'p', 'profile.json'), 'w') as f:
+        json.dump({'name': 'p', 'repos': {'api': {'github': 'neworg/platform', 'formerly': ['acme/api']}}}, f)
+    kept = os.environ['PREFLIGHT_PROFILES']
+    os.environ['PREFLIGHT_PROFILES'] = os.path.join(T, 'renamed')
+    fake_repo(os.path.join(T, 'renamed'), 'platform', {'b.json': {'lastReviewed': 'a1', 'findings': []}})
+    platform = os.path.join(T, 'renamed', 'platform')
+    subprocess.run(['git', '-C', platform, 'remote', 'add', 'origin', 'https://github.com/neworg/platform.git'], check=True)
+    os.environ['PREFLIGHT_REPOS'] = platform
+    was = {'runs': {'api:b': {'repo': 'api', 'github': 'acme/api', 'stateFile': '/gone/api/.git/preflight/b.json', 'findings': {}}}}
+    L.sync(was)
+    other_repo = {'runs': {'api:b': {'repo': 'api', 'github': 'someone/api', 'stateFile': '/gone/api/.git/preflight/b.json', 'findings': {}}}}
+    L.sync(other_repo)
+    # Two profiles that call their repo `api`, one of them by a name the other's had before.
+    os.makedirs(os.path.join(T, 'renamed', 'q'))
+    with open(os.path.join(T, 'renamed', 'q', 'profile.json'), 'w') as f:
+        json.dump({'name': 'q', 'repos': {'api': {'github': 'acme/api'}}}, f)
+    clash = {'runs': {'api:b': {'repo': 'api', 'github': 'acme/api', 'stateFile': '/gone/api/.git/preflight/b.json', 'findings': {}}}}
+    L.sync(clash)
+    checks.append(('a new repo with the old name keeps its own run', len(clash['runs']) == 2))
+    os.environ['PREFLIGHT_PROFILES'] = kept
+    checks.append(('a rename of the repo and its folder leaves one run; another repo of that name keeps its own',
+                   list(was['runs']) == ['api:b'] and was['runs']['api:b']['github'] == 'neworg/platform' and len(other_repo['runs']) == 2))
 
     failed = 0
     for name, ok in checks:

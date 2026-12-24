@@ -2,7 +2,7 @@
 """Build the brief that every finder and checker starts from, once per review.
 
 Usage (from the repo root):
-  brief.py --base SHA --head SHA [--working-tree] [--siblings PATH,PATH] [--out FILE]
+  brief.py --base SHA --head SHA [--working-tree] [--offline] [--siblings PATH,PATH] [--out FILE]
 
 It holds what each finder would otherwise look up for itself:
 - the functions, types and constants the change touches, with their callers and tests;
@@ -11,7 +11,8 @@ It holds what each finder would otherwise look up for itself:
 - the REVIEW.md "Never flag" lines whose globs match a changed path (advisory when only the change adds REVIEW.md);
 - the specs and ADRs the change edits, its commits name, or that mention the changed names.
 
-It reads only: git, and the files git shows. No network, no build. It writes the brief to --out
+It reads only: git, and the files git shows. No build, and no network, except to ask GitHub
+whether a repo no profile lists is one that moved (not with --offline). It writes the brief to --out
 (default: the Preflight state folder in the git common dir) and prints a JSON summary with its path.
 """
 import json
@@ -284,7 +285,7 @@ def main():
     working = '--working-tree' in a
     started = time.time()
     root = git('rev-parse', '--show-toplevel').strip()
-    match = prof.detect(root)
+    match = prof.detect(root, ask='--offline' not in a)
     global EXCLUDE
     EXCLUDE = [f':(exclude,glob){p}' for p in prof.generated_globs(match)]
     diff = git('diff', '--no-ext-diff', '-U0', base) if working else git('diff', '--no-ext-diff', '-U0', f'{base}...{head}')

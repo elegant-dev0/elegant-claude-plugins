@@ -9,7 +9,7 @@ Usage:
 Our threads carry a hidden marker `<!-- preflight:fp=<fingerprint> -->` in their first comment (older ones
 carry another name before `:fp=`; they count as ours too).
 `list` prints JSON: id, isResolved, isOutdated, path, line, raisedOn (the commit, lines and side it was posted on), ours, fingerprint, fixedMark (a comment says
-"Addressed in" or "fixed in <sha>"), title, firstCommentId, and
+"Addressed in" or "fixed in <sha>"), declinedMark (a reply turned it down, and none says it was fixed), title, firstCommentId, and
 each comment's author, time and body (trimmed), and mine (your gh account wrote the first comment).
 Read-only except `reply` and `resolve` without --dry-run.
 Every reply starts with TAG, as everything the skill posts does. Both refuse a thread that is not ours and
@@ -24,7 +24,14 @@ MARK = re.compile(r'<!-- [a-z][a-z-]*:fp=(.+?) -->')  # a fingerprint holds a pa
 MARKER = '<!-- preflight:fp={} -->'
 # Our resolve reply, and CodeRabbit's edit of its own comment ("✅ Addressed in commits abc1234 to def5678").
 # Not "should be addressed in a follow-up", which a finding's own text can say.
-FIXED = re.compile(r'✅\s*addressed in|(addressed|fixed) in (commits? )?[0-9a-f]{7}', re.I)
+FIXED = re.compile(r'✅\s*addressed in|(?<!not )(addressed|fixed) in (commits? )?[0-9a-f]{7}', re.I)
+# A reply that turns a finding down opens that way ("Fixed; not changed in b.ts" is a fix), or says early on that this
+# PR leaves it. Read from how authors word it, so a decline in other words still counts by whether the thread is resolved.
+DECLINED = re.compile(r'\W*(?:declin(?:ed|ing)|not (?:chang(?:ed|ing)|fix(?:ed|ing)|taking|applying|adopting)|won[\'’]t (?:fix|change)|wontfix|'
+                      r'leaving (?:this|that|these|it|as|the)|no change|skipp(?:ed|ing)|false positive|by design|intentional)\b'
+                      r'|.{0,200}?\b(?:not (?:fixed|changed) (?:in this PR|here)|leaving \w+(?: \w+)? as (?:it )?is)\b', re.I | re.S)
+TAKEN = re.compile(r'\W*(?:(?:good (?:catch|point)|you[\'’]re right|agreed)\W+)?(?:(?:(?:partly|partially|now) )?(?:fixed|addressed|changed after all)'
+                   r'|(?:done|changed) in (?:commits? )?[0-9a-f]{7,40})\b', re.I)
 QUERY = """
 query($owner:String!, $name:String!, $pr:Int!, $after:String) {
   viewer { login }
@@ -46,6 +53,15 @@ def title_of(body):
             return re.sub(r'\s+', ' ', b).strip()[:140]
     text = re.sub(r'\[([^\]]*)\]\([^)]*\)', r'\1', re.sub(r'[*`#>|]', ' ', body))
     return re.sub(r'\s+', ' ', re.split(r'(?<=[.!?])\s', text.strip(), maxsplit=1)[0])[:140]
+
+
+def declined(bodies):
+    """Did the replies turn the finding down? `bodies`: the thread's comments in order, the finding itself first. A fix
+    in any reply wins: a finding fixed in part, with the rest declined, was a real one. Only a reply's opening is read:
+    a bot's answer can quote a page of code and commits. A reviewer's "✅ Addressed" edit of the finding itself does not
+    overrule a decline: CodeRabbit also adds it to findings it withdrew or nobody fixed."""
+    replies = [re.sub(r'<!--.*?-->', '', b or '', flags=re.S).replace(TAG, '', 1).strip()[:300] for b in bodies[1:]]
+    return any(DECLINED.match(r) for r in replies) and not any(TAKEN.match(r) or FIXED.search(r) for r in replies)
 
 
 def tagged(text):
@@ -81,6 +97,7 @@ def list_threads(repo, pr):
                 'ours': bool(m), 'fingerprint': m.group(1) if m else None,
                 'mine': (first.get('author') or {}).get('login') == me,
                 'fixedMark': any(FIXED.search(c['body'] or '') for c in cs),  # before bodies are trimmed
+                'declinedMark': declined([c['body'] for c in cs]),
                 'title': title_of(first.get('body')),
                 'firstCommentId': first.get('databaseId'),
                 'comments': [{'author': (c.get('author') or {}).get('login'), 'at': c['createdAt'],

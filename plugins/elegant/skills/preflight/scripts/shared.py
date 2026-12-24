@@ -6,7 +6,8 @@ committed and pushed. A reviewer writes only their own folder, so two people nev
 that folder is committed, so a profile edit in progress is never pushed for them; an unpushed commit that changes
 anything else stops the push. `ledger.py report`, run in one of the profile's repos, pulls and reports on everyone's files.
 
-The login is the reviewer's GitHub login (`gh api user`), or PREFLIGHT_LOGIN. Local paths stay out of the files.
+The login is the reviewer's GitHub login (`gh api user`), or PREFLIGHT_LOGIN. Local paths stay out of the files; "state"
+is a digest of the state file's path, so a review in the ledger under two repo names still counts once in the team's report.
 A pull or push that fails (offline, no access, a conflict) is reported, and the commit waits for the next sync.
 """
 import glob, hashlib, json, os, re, subprocess
@@ -41,8 +42,17 @@ def sharing():
     return [p for p in prof.load_all() if p.get('sharedResults')]
 
 
-def slugs(p):
-    return {(r.get('github') or '').lower() for r in p.get('repos', {}).values()} - {''}
+def belongs(p, run):
+    """Is this run's repo one of the profile's, under a name it lists or the one GitHub now has for it? A name another
+    profile lists is that profile's: a repo handed over, or a new one with the old name, must not reach this team."""
+    slug, repos = (run.get('github') or '').lower(), p.get('repos', {})
+    if slug and any((r.get('github') or '').lower() == slug for r in repos.values()):
+        return True
+    owner = prof.by_slug(slug)
+    if owner:
+        return owner.profile['name'] == p['name']
+    listed = repos.get(run.get('repo'), {}).get('github')
+    return bool(slug and listed) and (prof.current_slug(listed) or '').lower() == slug
 
 
 def safe(name):
@@ -110,11 +120,13 @@ def publish(led):
         return {p['name']: {'error': 'no GitHub login: run `gh auth login`, or set PREFLIGHT_LOGIN'} for p in profiles}
     out = {}
     for p in profiles:
-        repos, mine, written = slugs(p), os.path.join(p['dir'], 'results', safe(who)), 0
+        mine, written = os.path.join(p['dir'], 'results', safe(who)), 0
         for key, r in led['runs'].items():
-            if (r.get('github') or '').lower() not in repos:
+            if not belongs(p, r):
                 continue
             body = {**{k: v for k, v in r.items() if k not in LOCAL_ONLY}, 'by': who}
+            if r.get('stateFile'):
+                body['state'] = hashlib.sha1(r['stateFile'].encode()).hexdigest()[:12]
             path = os.path.join(mine, safe(r['repo']), safe(key.split(':', 1)[-1]) + '.json')
             written += write(path, json.dumps(body, indent=1, sort_keys=True) + '\n')
         out[p['name']] = {'written': written, **push(p['dir'], mine)}

@@ -73,7 +73,7 @@ def main():
     with open(scope_path) as f:
         s = json.load(f)
     repo, root, base, head = s['repo'], s['repoRoot'], s['base'], s['head']
-    match = prof.detect(root)
+    match = prof.detect(root, ask=not s.get('offline'))
     probes = opt('--probes', f'/tmp/preflight-probes/{repo}-{head[:8]}')
     sibs = opt('--siblings')
     siblings = [p for p in sibs.split(',') if p] if sibs is not None else prof.siblings(root, match)

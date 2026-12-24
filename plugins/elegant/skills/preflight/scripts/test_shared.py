@@ -11,6 +11,8 @@ sys.path.insert(0, HERE)
 for k, v in {'GIT_AUTHOR_NAME': 't', 'GIT_AUTHOR_EMAIL': 't@example.com', 'GIT_COMMITTER_NAME': 't',
              'GIT_COMMITTER_EMAIL': 't@example.com', 'GIT_CONFIG_NOSYSTEM': '1'}.items():
     os.environ[k] = v
+import ledger  # noqa: E402
+import profile as prof  # noqa: E402
 import shared  # noqa: E402
 
 PROFILE = {'name': 'team', 'sharedResults': True, 'repos': {'app': {'github': 'team/app', 'folder': 'app'}}}
@@ -202,6 +204,35 @@ def main():
     os.environ['PREFLIGHT_PROFILES'] = os.path.join(T, 'alice', 'profiles')
     checks.append(('no login: an error to act on, nothing written', 'gh auth login' in shared.publish(led)['team'].get('error', '')))
     shared.login = real_login
+
+    # A repo that moved: the ledger has one review under both names, and the profile may still have the old one.
+    real_slug, prof.current_slug = prof.current_slug, lambda s: {'team/app': 'neworg/site'}.get(s)
+    shared.login = lambda: 'alice'
+    same = {**run('alice', 'moved'), 'stateFile': '/x/app/.git/preflight/moved.json'}
+    pair = {'runs': {'app:moved': same, 'site:moved': {**same, 'repo': 'site', 'github': 'neworg/site'}}, 'notes': []}
+    there = lambda r: shared.belongs({'name': 'team', 'repos': {'app': {'github': 'team/app'}}}, r)
+    checks.append(('a moved repo is still shared before the profile is updated, and another repo with its name is not',
+                   there({'repo': 'app', 'github': 'neworg/site'}) and not there({'repo': 'app', 'github': 'someone/app'})))
+    # Another profile that lists the name owns the repo: one handed over to a client, and a new one with an old name.
+    client = os.path.join(T, 'alice', 'profiles', 'client')
+    os.makedirs(client)
+    with open(os.path.join(client, 'profile.json'), 'w') as f:
+        json.dump({'name': 'client', 'repos': {'app': {'github': 'neworg/site'}, 'api': {'github': 'team/api'}}}, f)
+    agency = {'name': 'team', 'repos': {'app': {'github': 'team/app'}, 'platform': {'github': 'team/platform', 'formerly': ['team/api']}}}
+    checks.append(("a repo another profile lists is never shared with this one's team", not shared.belongs(agency, {'repo': 'app', 'github': 'neworg/site'})
+                   and not shared.belongs(agency, {'repo': 'api', 'github': 'team/api'}) and shared.belongs(agency, {'repo': 'platform', 'github': 'team/platform'})))
+    shutil.rmtree(client)
+    with open(os.path.join(alice, 'profile.json')) as f:
+        text = f.read()
+    with open(os.path.join(alice, 'profile.json'), 'w') as f:
+        json.dump({**PROFILE, 'repos': {'site': {'github': 'neworg/site', 'formerly': ['team/app']}}}, f)
+    shared.publish(pair)
+    copies = [json.load(open(os.path.join(alice, 'results', 'alice', d, 'moved.json'))) for d in ('app', 'site')]
+    checks.append(('its two copies count once for the team, and show no path', len(ledger.once(copies)) == 1
+                   and len(ledger.once([copies[0], {**copies[0], 'by': 'bob'}])) == 2 and '/x/app' not in json.dumps(copies)))
+    with open(os.path.join(alice, 'profile.json'), 'w') as f:
+        f.write(text)
+    shared.login, prof.current_slug = real_login, real_slug
 
     failed = 0
     for name, ok in checks:

@@ -3,7 +3,8 @@
 - `gh pr create` until Preflight has reviewed the commit the PR would propose, and
 - `git push` of a branch that has an open PR until Preflight has reviewed the commit being pushed,
 so that fix commits are reviewed too. Push mode reviews only what changed since the last review.
-A push of a branch with no open PR (the first push, before `gh pr create`) is not held. Other repos are never held.
+A push of a branch with no open PR (the first push, before `gh pr create`) is not held. Other repos are not held, except that
+one with the same name or folder as a gated repo can be taken for it, for example while GitHub can't be asked.
 
 Wired by the elegant plugin's hooks/hooks.json as Bash hooks filtered by `"if": "Bash(gh pr create *)"` and
 `"Bash(git *)"` (any git command, so `git -c x=y push` reaches it too; the others pass in a few ms). It reads the
@@ -11,7 +12,7 @@ hook input on stdin and the review's state file, <git common dir>/preflight/<bra
 every run. The command runs (exit 0) when that file's `lastReviewed` is the commit the PR would propose or the
 push would send, and the review was of that commit (a `working-tree` review that read uncommitted edits to tracked
 files does not count; untracked files alone are fine, since they are never pushed). Otherwise it is blocked (exit 2), and stderr tells the session why. To find an open PR it runs
-`gh pr list`. `gh pr create --head` is checked at the branch as origin has it now (`git ls-remote`; held when that
+`gh pr list`, and to tell whether a checkout is a gated repo under a new name, `gh api repos/<listed name>`. `gh pr create --head` is checked at the branch as origin has it now (`git ls-remote`; held when that
 cannot be read), and a head in another owner's fork is held. A push to a remote with several gated push URLs is
 checked against each. A review limited to named files does not count, nor does one whose `finders` names no finder
 (a "fix review" by one agent, or a read by the main thread). The gate reads what the session wrote: it cannot tell
@@ -30,7 +31,8 @@ Limits: the command is read best-effort. A `gh pr create` or `git push` inside `
 or a script, a PR opened through `gh api`, a `cd` into a shell variable, `$( )` inside an unquoted heredoc body,
 and the scope of a `cd` inside `( )` are not followed. `git push --all` and `--mirror` are
 checked for the current branch only, and the matching refspec `:` is held; `remote.<name>.push` refspecs and `push.default=matching` are not read, and
-wildcard refspecs are not checked. A refspec written as a shell variable is held: write the branch out.
+wildcard refspecs are not checked. A moved repo is recognized by its name or main folder, so a fresh clone under its
+new name, or `--repo <new owner>/$VAR`, passes until the profile lists the new name. A refspec written as a shell variable is held: write the branch out.
 """
 import json
 import os
@@ -78,7 +80,20 @@ def prof_git(root, *args):
     return r.stdout.strip() if r.returncode == 0 else ''
 
 
-prof.git = prof_git
+def prof_current_slug(slug):
+    """profile.py's current_slug, held to the same deadline. "No such repo" is an answer; any other failure raises, which
+    blocks: a checkout that looks like a gated repo under a new name must not pass because GitHub could not be asked."""
+    if not prof.gated(prof.by_slug(slug)):
+        return None  # nothing to hold, whatever its name is now
+    r = subprocess.run(['gh', 'api', f'repos/{slug}', '--jq', '.full_name'], capture_output=True, text=True, timeout=budget(10))
+    if r.returncode == 0:
+        return r.stdout.strip() or None
+    if 'HTTP 404' in r.stderr:
+        return None
+    raise RuntimeError(f'could not ask GitHub whether {slug} has moved: {r.stderr.strip()[:200]}')
+
+
+prof.git, prof.current_slug = prof_git, prof_current_slug
 
 
 def mask_literals(cmd):
@@ -197,6 +212,12 @@ def moved_before(masked, m):
     return mv.group('verb') if mv else None
 
 
+def same_repo(a, b):
+    """Two GitHub names for one repo: the same name, or one is what GitHub now calls the other."""
+    a, b = (a or '').lower(), (b or '').lower()
+    return a == b or bool(a and b) and ((prof.current_slug(a) or '').lower() == b or (prof.current_slug(b) or '').lower() == a)
+
+
 def check(cmd, masked, m, cwd):
     where = directory(cmd, masked, m, cwd)
     flags = gh_flags(cmd, masked, m.end())
@@ -206,14 +227,15 @@ def check(cmd, masked, m, cwd):
         mm = re.match(r'^(?:https?://github\.com/)?([^/\s]+)/([^/\s]+?)(?:\.git)?/?$', flags['repo'])
         if not mm:
             return
-        owners = {(r.get('github') or '').split('/')[0].lower() for p in prof.load_all() if p.get('gate')
-                  for r in p.get('repos', {}).values()}
+        owners = {s.split('/')[0] for p in prof.load_all() if p.get('gate') for r in p.get('repos', {}).values() for s in prof.slugs(r)}
         if re.search(r'[$`]', flags['repo']):
             if re.search(r'[$`]', mm.group(1)) or mm.group(1).lower() in owners:
                 block(f'the review gate cannot tell which repo `{flags["repo"]}` is. '
                       'Run gh pr create once per repo, with the repo written out. ' + SKIP_HINT)
             return
-        named = prof.by_slug(f'{mm.group(1)}/{mm.group(2)}')
+        slug = f'{mm.group(1)}/{mm.group(2)}'
+        there = git(where, 'rev-parse', '--show-toplevel')
+        named = prof.by_slug(slug) or prof.moved(there, slug)
         if not prof.gated(named):
             return  # no profile gates that repo
 
@@ -228,7 +250,7 @@ def check(cmd, masked, m, cwd):
         if not prof.gated(here):
             return
         named = here
-    elif (here.github or '').lower() != (named.github or '').lower():
+    elif not same_repo(here.github, named.github):
         block(f'the PR is for {named.repo}, but this checkout ({root}) is {here.repo if here.profile else "not one of its repos"}. '
               f'Run gh pr create from the {named.repo} checkout. ' + SKIP_HINT)
 
@@ -238,7 +260,9 @@ def check(cmd, masked, m, cwd):
               f'would propose. Run the {verb} as its own command, then gh pr create. ' + SKIP_HINT)
     head = flags.get('head', '')
     owner, _, branch = head.rpartition(':')
-    if owner and owner.lower() != (named.github or '').split('/')[0].lower():
+    # Its owner may be an old one, but only while GitHub still sends that name here: a former owner can have a fork now.
+    if owner and not any(s and s.split('/')[0].lower() == owner.lower() and same_repo(here.github, s)
+                         for s in (here.github, named.github, *prof.slugs(named.entry))):
         block(f'the PR head is in {owner}\'s fork, which the review gate cannot read. ' + SKIP_HINT)
     if branch:
         # gh does not push with --head: the PR proposes the branch as origin has it now, not a local tracking ref.
@@ -338,7 +362,7 @@ def check_push(cmd, masked, m, cwd):
     targets = {}  # every gated repo the push reaches: a remote can have several push URLs
     for url in (git(root, 'remote', 'get-url', '--push', '--all', remote) or remote).splitlines():  # where git sends it
         slug = prof.slug_of(url)
-        target = prof.by_slug(slug) if slug else (prof.detect(root) if url == origin else None)
+        target = (prof.by_slug(slug) or prof.moved(root, slug)) if slug else (prof.detect(root) if url == origin else None)
         if prof.gated(target) and target.github:
             targets.setdefault(target.github.lower(), target)
     if not targets:

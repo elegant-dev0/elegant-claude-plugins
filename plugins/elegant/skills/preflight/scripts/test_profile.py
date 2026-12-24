@@ -59,7 +59,7 @@ def main():
     # A user profile folder comes first, and a broken profile there is skipped.
     user = os.path.join(T, 'user-profiles')
     def write(folder, body):
-        os.makedirs(os.path.join(user, folder))
+        os.makedirs(os.path.join(user, folder), exist_ok=True)
         with open(os.path.join(user, folder, 'profile.json'), 'w') as f:
             f.write(body if isinstance(body, str) else json.dumps(body))
     write('mine', {'name': 'mine', 'repos': {'widgets': {'github': 'someone/widgets'}}})
@@ -82,6 +82,46 @@ def main():
         ('a broken profile is skipped, not fatal', isinstance(prof.load_all(), list)),
         ('valid JSON of the wrong shape is skipped too', isinstance(loaded, list) and 'bad' not in loaded, loaded),
         ("an exact slug in a later profile beats a name in an earlier one", prof.detect(team_b).repo == 'tb-web'),
+    ]
+    os.environ['PREFLIGHT_PROFILES'] = BUNDLED
+
+    # A repo that was renamed or moved to another owner.
+    asked = []
+    def github(slug):
+        asked.append(slug)
+        return {'acme/api': 'neworg/platform', 'acme/web': 'acme/web'}.get(slug)
+    real, prof.current_slug = prof.current_slug, github
+    moved = repo(os.path.join(T, 'mv', 'api-server'), 'https://github.com/neworg/platform.git')
+    subprocess.run(['git', '-C', moved, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'b'], check=True)
+    linked = os.path.join(T, 'mv', 'some-worktree')
+    subprocess.run(['git', '-C', moved, 'worktree', 'add', '-q', linked], check=True, capture_output=True)
+    m, w = prof.detect(moved), prof.detect(linked)
+    fork = prof.detect(repo(os.path.join(T, 'fork', 'acme-api'), 'https://github.com/someone/thing.git'))
+    asked.clear(); prof.moved(None, 'neworg/acme-api')
+    with_name = list(asked)
+    asked.clear()
+    prof.detect(other); prof.detect(api)
+    quiet = list(asked)
+    bare = prof.moved(None, 'neworg/api-server'), prof.moved('', 'neworg/platform')
+    prof.current_slug = real
+    write('listed', {'name': 'listed', 'gate': True, 'repos': {'api': {'github': 'neworg/platform', 'formerly': ['acme/api']}}})
+    os.environ['PREFLIGHT_PROFILES'] = user
+    old = prof.detect(api)
+    write('listed', {'name': 'listed', 'gate': True, 'repos': {'platform': {'github': 'neworg/platform', 'formerly': ['acme/api']},
+                                                               'new-api': {'github': 'acme/api'}}})
+    reused = prof.detect(api).repo, prof.by_slug('acme/api').repo
+    write('listed', {'name': 'listed', 'gate': True, 'repos': {'api': {'github': 'neworg/platform', 'formerly': 'acme/api'}}})
+    as_text = prof.by_slug('acme/api')
+    checks += [
+        ('a moved repo keeps its profile, found by its folder and GitHub', m.repo == 'acme-api' and m.github == 'neworg/platform' and prof.gated(m)),
+        ('so does a worktree of it, whatever its folder', w.repo == 'acme-api'),
+        ('a folder with the same name but another repo does not', fork.profile is None),
+        ('GitHub is not asked about a repo that matches, or that looks like none', quiet == [], quiet),
+        ('a checkout with the old address matches through "formerly"', old.repo == 'api' and old.github == 'neworg/platform'),
+        ('a new repo that took the old name keeps its own entry', reused == ('new-api', 'new-api')),
+        ('"formerly" written as text works too', as_text is not None and as_text.repo == 'api'),
+        ('with no checkout, only the name itself can point to a moved repo', bare == (None, None) and 'acme/api' in with_name),
+        ('by_slug knows the old name, and gives the new one', prof.by_slug('ACME/api').github == 'neworg/platform'),
     ]
     os.environ['PREFLIGHT_PROFILES'] = BUNDLED
 

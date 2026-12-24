@@ -22,6 +22,10 @@ if sys.argv[1:3] == ['pr', 'list']:
     if by_repo:
         print(json.loads(by_repo).get(sys.argv[sys.argv.index('--repo') + 1], '[]')); sys.exit(0)
     print(os.environ.get('FAKE_GH_PRS', '[]')); sys.exit(0)
+if sys.argv[1] == 'api' and sys.argv[2] == 'repos/acme/web' and os.environ.get('FAKE_GH_MOVED'):
+    print(os.environ['FAKE_GH_MOVED']); sys.exit(0)
+if sys.argv[1] == 'api':
+    sys.stderr.write('gh: Not Found (HTTP 404)\\n'); sys.exit(1)
 sys.stderr.write('fake gh: unexpected call\\n'); sys.exit(1)
 '''
 
@@ -258,6 +262,50 @@ def main():
          prep=lambda: (unreviewed(), g(app, 'tag', '-f', 'claude/test-gate')), prs=pr_at(prev))
     case('push and PR in one command, both unreviewed', 2, app, 'git push -u origin claude/test-gate && gh pr create',
          'Not opening this PR yet', prep=lambda: (unreviewed(), g(app, 'tag', '-d', 'claude/test-gate')))
+
+
+    # The gated repo acme/web, moved to neworg/site: the profile still has the old name.
+    site = os.path.join(T, 'web')
+    os.makedirs(site)
+    g(site, 'init', '-q', '-b', 'feat')
+    bare = os.path.join(T, 'github.com', 'neworg', 'site.git')  # reads as GitHub's address, and `git ls-remote` stays local
+    os.makedirs(bare)
+    g(bare, 'init', '-q', '--bare')
+    g(site, 'remote', 'add', 'origin', bare)
+    g(site, 'commit', '-q', '--allow-empty', '-m', 'one')
+    with_gh = dict(os.environ, PATH=BIN + os.pathsep + os.environ.get('PATH', ''), FAKE_GH_PRS=pr_at('f' * 40))
+    now_site = dict(with_gh, FAKE_GH_MOVED='neworg/site')
+    case('a moved repo is still gated', 2, site, 'gh pr create --title x', 'has not reviewed acme-web', env=now_site)
+    case('a moved repo named with --repo too', 2, site, 'gh pr create --repo neworg/site', 'has not reviewed acme-web', env=now_site)
+    # The checkout and the command can use different names for it, and the reviewed commit still passes.
+    old_web = os.path.join(T, 'old', 'web')
+    os.makedirs(old_web)
+    g(old_web, 'init', '-q', '-b', 'feat')
+    g(old_web, 'remote', 'add', 'origin', 'https://github.com/acme/web.git')
+    g(old_web, 'commit', '-q', '--allow-empty', '-m', 'one')
+    unmark = lambda: (state(site, 'feat'), state(old_web, 'feat'))
+    for d, name in ((site, 'acme/web'), (old_web, 'neworg/site')):
+        case(f'reviewed, and --repo has the other name ({name})', 0, d, f'gh pr create --repo {name}', env=now_site, prep=lambda d=d: state(d, 'feat', g(d, 'rev-parse', 'HEAD')))
+    fork = os.path.join(T, 'forked', 'web')
+    os.makedirs(fork)
+    g(fork, 'init', '-q', '-b', 'feat')
+    g(fork, 'remote', 'add', 'origin', 'https://github.com/someone/web.git')
+    case('a fork of the gated repo is still another repo', 2, fork, 'gh pr create --repo acme/web', 'but this checkout', env=now_site)
+    case('a head named with the old owner is not a fork', 2, site, 'gh pr create --head acme:nope', 'cannot find branch nope on origin', env=now_site)
+    case("the old owner's own fork is", 2, site, 'gh pr create --head acme:nope', "acme's fork", env=dict(with_gh, FAKE_GH_MOVED='acme/web', PREFLIGHT_PROFILES=os.path.join(T, 'moved-profiles')))
+    listed = os.path.join(T, 'moved-profiles', 'p')
+    os.makedirs(listed)
+    with open(os.path.join(listed, 'profile.json'), 'w') as f:
+        json.dump({'name': 'p', 'gate': True, 'repos': {'site': {'github': 'neworg/site', 'formerly': ['acme/web']}}}, f)
+    case('the old owner with the repo in a variable is held too', 2, site, 'gh pr create --repo acme/$R', 'cannot tell which repo',
+         env=dict(with_gh, PREFLIGHT_PROFILES=os.path.dirname(listed)))
+    case('a moved repo named outside any checkout', 2, notgit, 'gh pr create --repo neworg/web --head feat', 'found no git checkout',
+         env=dict(with_gh, FAKE_GH_MOVED='neworg/web'))
+    case('a push to a moved repo too', 2, site, 'git push origin feat', 'has an open PR', env=now_site, prep=unmark)
+    case('a repo that only shares the folder name is let through', 0, site, 'gh pr create --title x', env=dict(with_gh, FAKE_GH_MOVED='acme/web'))
+    case('GitHub cannot be asked whether it moved: held', 2, site, 'gh pr create --title x', 'could not ask GitHub',
+         env=dict(with_gh, FAKE_GH_FAIL='1'))
+    case('the old name is gone from GitHub: let through', 0, site, 'gh pr create --title x', env=with_gh)
 
     failed = 0
     for name, code, cwd, command, contains, prep, env, raw_input, prs in cases:

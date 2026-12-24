@@ -91,7 +91,7 @@ def main():
 
     root = git('rev-parse', '--show-toplevel')
     os.chdir(root)
-    match = prof.detect(root)
+    match = prof.detect(root, ask=not offline)
     repo = match.repo
     head = git('rev-parse', 'HEAD')
     branch = git('symbolic-ref', '--quiet', '--short', 'HEAD', check=False)
@@ -189,9 +189,15 @@ def main():
         spec_like = files and all(re.search(r'^specs/|(^|/)adrs/|\.mdx?$', f['path']) for f in files if not f['generated'])
         mode = 'push' if increment else ('spec' if spec_like else 'full')
 
+    # GitHub has this repo under another name than the profile does.
+    old = match.entry.get('github')
+    renamed = (f"the {match.profile['name']} profile lists {match.repo} as {old}, which is now {match.github}: change `github` "
+               f'in its profile.json and add {old} to its list of old names, "formerly": ["{old}"]') if match.profile and not offline and old and match.github \
+        and not prof.has_slug(match.entry, match.github) and prof.moved(root, match.github) else None
+
     print(json.dumps({
-        'repo': repo, 'github': match.github, 'profile': (match.profile or {}).get('name'), 'repoRoot': root, 'branch': branch, 'head': head, 'baseRef': base_ref, 'base': base,
-        'pr': pr, 'headOnPr': bool(pr and pr.get('headRefOid') == head), 'mode': mode, 'scope': 'working-tree' if working_tree else 'committed', 'diffCmd': diff_cmd,
+        'repo': repo, 'github': match.github, 'profile': (match.profile or {}).get('name'), 'profileOutdated': renamed, 'repoRoot': root, 'branch': branch, 'head': head, 'baseRef': base_ref, 'base': base,
+        'pr': pr, 'headOnPr': bool(pr and pr.get('headRefOid') == head), 'mode': mode, 'offline': offline, 'scope': 'working-tree' if working_tree else 'committed', 'diffCmd': diff_cmd,
         'uncommitted': {'modified': modified, 'untracked': untracked},
         'size': {'lines': lines, 'class': size}, 'signals': signals, 'files': files,
         'commits': (git('log', '--format=%h %s', f'{base}..{head}', check=False) or '').splitlines(),

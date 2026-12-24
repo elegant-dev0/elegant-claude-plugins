@@ -145,7 +145,9 @@ def sync(led):
             stem = os.path.basename(sf)[:-5]
             key = f'{repo}:{stem}'
             other = led['runs'].get(key, {})
-            same_slug = bool(match.github) and (other.get('github') or '').lower() == match.github.lower()
+            was = prof.by_slug(other.get('github'))  # the same entry under the name it had before a move is the same repo
+            same_slug = bool(match.github) and ((other.get('github') or '').lower() == match.github.lower() or bool(
+                was and prof.has_slug(match.entry, match.github) and (was.profile, was.repo) == (match.profile, match.repo)))
             if other.get('stateFile') not in (None, sf) and not same_slug:
                 # another repository with the same name and branch: never mix their findings, or publish one's as the other's
                 key += '@' + (match.github or hashlib.sha1(sf.encode()).hexdigest()[:8])
@@ -181,6 +183,8 @@ def outcome_of(f):
 
 
 def thread_outcome(t):
+    if t.get('declinedMark'):  # resolving a thread also closes one the author turned down
+        return 'declined'
     if t.get('fixedMark') or (t.get('isResolved') and t.get('isOutdated')):
         return 'fixed'
     if t.get('isResolved'):
@@ -303,16 +307,26 @@ def retry(t):
     return 'alreadyRead' not in t or (t['alreadyRead'] is None and 0 < t.get('readTries', 0) < 3)
 
 
+READING = 2  # how thread_outcome reads a thread. 2: a declined thread that was resolved is declined, not fixed
+
+
+def stale(run, settled):
+    """Settled by an older reading that could have called a declined thread fixed."""
+    return settled.get('reading', 1) < READING and any(
+        o == 'fixed' for o in [t.get('outcome') for t in settled.get('others', [])] + [f.get('thread') for f in run['findings'].values()])
+
+
 def settle(led, include_open=False, pr_fn=gh_pr, threads_fn=None, reviews_fn=posted_reviews):
     if threads_fn is None:
         from threads import list_threads as threads_fn
     done = 0
-    for key, run in led['runs'].items():
+    for run in once(led['runs'].values()):
         before = run.get('settled', {})
         final = before.get('prState') in ('MERGED', 'CLOSED')
-        # settled before alreadyRead existed, or when it could only say "try later": read its threads
-        # once more, on the machine that has the repo
-        if final and not (run.get('repoRoot') and any(is_miss(t) and retry(t) for t in before.get('others', []))):
+        # settled before alreadyRead existed, when it could only say "try later", or by an older reading of the
+        # outcomes: read its threads once more, on the machine that has the repo
+        if final and not (run.get('repoRoot') and (stale(run, before) or
+                                                   any(is_miss(t) and retry(t) for t in before.get('others', [])))):
             continue
         pr = pr_fn(run['repo'], run)
         if final and not pr:
@@ -323,7 +337,11 @@ def settle(led, include_open=False, pr_fn=gh_pr, threads_fn=None, reviews_fn=pos
         run['pr'] = pr['number']
         if pr['state'] == 'OPEN' and not include_open:
             continue
-        threads = threads_fn(run['github'], pr['number'])
+        try:
+            threads = threads_fn(run['github'], pr['number'])
+        except SystemExit as e:  # one failed read must not lose the PRs already read; this one is tried again next time
+            print(f"skipped {run['repo']}#{pr['number']}: {e}", file=sys.stderr)
+            continue
         ids = {f.get('threadId') for f in run['findings'].values()} - {None}
         mine = [t for t in threads if t.get('ours') or t['id'] in ids]  # older posts carry no marker, only a threadId
         ours = {t.get('fingerprint') or t['id']: t for t in mine}
@@ -336,7 +354,8 @@ def settle(led, include_open=False, pr_fn=gh_pr, threads_fn=None, reviews_fn=pos
                 f['thread'] = thread_outcome(t)
             f['outcome'] = outcome_of(f)
         others, reviewed, complete = [], False, True
-        tries = {(o.get('by'), o.get('path'), o.get('line'), o.get('title')): o.get('readTries', 0) for o in before.get('others', [])}
+        same = lambda o: (o.get('by'), o.get('path'), o.get('line'), o.get('title'))
+        known = {same(o): o for o in before.get('others', [])}
         for t in threads:
             if t in mine:
                 continue
@@ -344,23 +363,40 @@ def settle(led, include_open=False, pr_fn=gh_pr, threads_fn=None, reviews_fn=pos
             others.append({'by': first.get('author'), 'path': t['path'], 'line': t['line'], 'outcome': thread_outcome(t),
                            'title': t.get('title') or title_of(first.get('body')),
                            'nearOurs': near(t, spots), 'nearRefuted': near(t, refuted)})
-            if is_miss(others[-1]):
+            was = known.get(same(others[-1]), {})
+            if is_miss(others[-1]) and was.get('alreadyRead') is not None:
+                others[-1]['alreadyRead'] = was['alreadyRead']  # answered before; the worktree it was read in may be gone
+            elif is_miss(others[-1]):
                 if reviewed is False:
                     posted = reviews_fn(run['github'], pr['number'])
                     reviewed, complete = (run.get('reviewed') or []) + (posted or []), posted is not None
                 o = others[-1]
                 seen = already_read(run.get('repoRoot'), t, reviewed, complete=complete)
                 if seen == 'later':
-                    o['alreadyRead'], o['readTries'] = None, tries.get((o['by'], o['path'], o['line'], o['title']), 0) + 1
+                    o['alreadyRead'], o['readTries'] = None, was.get('readTries', 0) + 1
                 else:
                     o['alreadyRead'] = seen
-        run['settled'] = {'at': before['at'] if final else now(), 'prState': pr['state'], 'url': pr.get('url'), 'others': others}
+        run['settled'] = {'at': before['at'] if final else now(), 'prState': pr['state'], 'url': pr.get('url'), 'others': others,
+                          'reading': READING}
         done += 1
     return done
 
 
+def once(runs):
+    """Each review one time. A repo that moved, or a checkout under another name, has its reviews in the ledger under both
+    names, read from the same state file: keep the one reviewed last (its state holds the earlier findings too), then the
+    settled one. Shared runs carry a digest of the state file's path instead of the path."""
+    best = {}
+    for i, r in enumerate(runs):
+        k = r.get('stateFile') or (r.get('by'), r['state']) if r.get('stateFile') or r.get('state') else i
+        rank = (r.get('reviewedAt') or '', r.get('settled', {}).get('prState') in ('MERGED', 'CLOSED'))
+        if k not in best or rank > best[k][0]:
+            best[k] = (rank, r)
+    return [r for _, r in best.values()]
+
+
 def report(led, since=None):
-    runs = [r for r in led['runs'].values() if not since or (r.get('reviewedAt') or '') >= since]
+    runs = [r for r in once(led['runs'].values()) if not since or (r.get('reviewedAt') or '') >= since]
     out = {'reviews': len(runs), 'settled': sum(r.get('settled', {}).get('prState') in ('MERGED', 'CLOSED') for r in runs),
            'outcomes': {}, 'byVersion': {}, 'byFinder': {}, 'bySeverity': {}, 'byReviewer': {}, 'misses': [], 'missesRefuted': 0,
            'missesBy': {}, 'notReadYet': 0, 'readUnknown': 0, 'declined': []}
@@ -433,6 +469,12 @@ def print_report(r):
 def main():
     a = sys.argv[1:]
     cmd = a[0] if a else ''
+    # Before anything is read or written: `settle --help` once started a real settle.
+    known = {'sync': [], 'settle': ['--include-open'], 'report': ['--since', '--json', '--mine'], 'note': []}.get(cmd)
+    flags = a[1:2] if cmd == 'note' else a[1:]  # a note's text may hold a dash, but not start with one
+    if {'-h', '--help'} & set(a) or known is not None and any(x.startswith('-') and x not in known for x in flags):
+        print(__doc__)
+        sys.exit(0 if {'-h', '--help'} & set(a) else 2)
     led = load()
     base = json.loads(json.dumps(led))  # as loaded, so save keeps what another command wrote meanwhile
     if cmd in ('sync', 'settle'):
