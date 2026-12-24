@@ -67,7 +67,7 @@ def state(repo, key, last=None, raw=None, folder='preflight'):
             os.remove(p)
         return
     with open(p, 'w') as f:
-        f.write(raw if raw is not None else json.dumps({'lastReviewed': last}))
+        f.write(raw if raw is not None else json.dumps({'lastReviewed': last, 'finders': ['General']}))
 
 
 def run(cwd, command, env=None, raw_input=None, prs=None):
@@ -168,15 +168,27 @@ def main():
     case('a review that read uncommitted edits does not count', 2, app, 'gh pr create --title x', 'uncommitted edits',
          prep=lambda: (g(app, 'remote', 'set-url', 'origin', ORIGIN),
                        g(app, 'update-ref', '-d', 'refs/remotes/origin/claude/other-branch'),
-                       state(app, key, raw=json.dumps({'lastReviewed': head, 'scope': 'working-tree', 'modified': ['a.ts']}))))
+                       state(app, key, raw=json.dumps({'lastReviewed': head, 'finders': ['General'], 'scope': 'working-tree', 'modified': ['a.ts']}))))
     case('a review that saw only untracked files counts', 0, app, 'gh pr create --title x',
-         prep=lambda: state(app, key, raw=json.dumps({'lastReviewed': head, 'scope': 'working-tree', 'modified': []})))
+         prep=lambda: state(app, key, raw=json.dumps({'lastReviewed': head, 'finders': ['General'], 'scope': 'working-tree', 'modified': []})))
     case('a review limited to named files does not count', 2, app, 'gh pr create --title x', 'covered only named files',
-         prep=lambda: state(app, key, raw=json.dumps({'lastReviewed': head, 'scope': 'committed', 'named': ['lib/a.ts']})))
+         prep=lambda: state(app, key, raw=json.dumps({'lastReviewed': head, 'finders': ['General'], 'scope': 'committed', 'named': ['lib/a.ts']})))
+    for label, found in (('one agent', ['Fix review']), ('an agent type', ['general-purpose agent']), ('a loose label', ['Security check', 'General review']), ('the main thread', ['main thread']), ('nobody', []), ('null', None)):
+        case(f'a review by {label} does not count', 2, app, 'gh pr create --title x', 'names no Preflight finder',
+             prep=lambda found=found: state(app, key, raw=json.dumps({'lastReviewed': head, 'finders': found})))
+    case('a review with no finders field does not count', 2, app, 'gh pr create --title x', 'names no Preflight finder',
+         prep=lambda: state(app, key, raw=json.dumps({'lastReviewed': head})))
+    case('a fix review holds a push to an open PR', 2, app, 'git push', 'names no Preflight finder', prs=pr_at(prev),
+         prep=lambda: state(app, key, raw=json.dumps({'lastReviewed': head, 'finders': ['Fix review']})))
+    for label in ('Contracts (auth)', 'Hunks 2', 'General finder', 'Performance and quality'):
+        case(f'a review by {label} counts', 0, app, 'gh pr create --title x',
+             prep=lambda label=label: state(app, key, raw=json.dumps({'lastReviewed': head, 'finders': [label]})))
+    case('a labelled finder counts', 0, app, 'gh pr create --title x',
+         prep=lambda: state(app, key, raw=json.dumps({'lastReviewed': head, 'finders': ['Fix review', 'contracts+security']})))
     case('an empty named list counts', 0, app, 'gh pr create --title x',
-         prep=lambda: state(app, key, raw=json.dumps({'lastReviewed': head, 'scope': 'committed', 'named': []})))
+         prep=lambda: state(app, key, raw=json.dumps({'lastReviewed': head, 'finders': ['General'], 'scope': 'committed', 'named': []})))
     case('a committed review counts', 0, app, 'gh pr create --title x',
-         prep=lambda: state(app, key, raw=json.dumps({'lastReviewed': head, 'scope': 'committed'})))
+         prep=lambda: state(app, key, raw=json.dumps({'lastReviewed': head, 'finders': ['General'], 'scope': 'committed'})))
     case('commit then gh pr create in one call, reviewed head', 2, app, 'git commit -qam fix && gh pr create',
          'runs `git commit` before gh pr create', prep=lambda: state(app, key, head))
     case('bad hook input', 1, app, '', 'could not read the hook input', raw_input='not json')

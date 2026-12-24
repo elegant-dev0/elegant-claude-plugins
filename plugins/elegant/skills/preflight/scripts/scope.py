@@ -5,12 +5,13 @@ Usage: scope.py [--mode auto|full|push|spec] [--base REF] [--offline] [--commits
 
 Prints literal SHAs, the files to review (generated files marked), the change size,
 the state file path, and, when an earlier review exists, the increment since it. An earlier review that read
-uncommitted edits or only named files is no baseline (`noBaseline` says why). `named` echoes the FILE filter.
+uncommitted edits or only named files, or that names no finder, is no baseline (`noBaseline` says why). `named` echoes the FILE filter.
 Read-only, except `git fetch` of the base branch (skipped with --offline).
 """
 import json, os, re, subprocess, sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from finders import names_a_finder  # noqa: E402
 import profile as prof  # noqa: E402  (generated paths, signals and repo names come from the project's profile)
 
 
@@ -158,6 +159,9 @@ def main():
     elif state and state.get('lastReviewed') and state.get('named'):
         no_baseline = (f'the last review, at {str(state["lastReviewed"])[:7]}, covered only named files, '
                        'so it does not stand for that commit: reviewing in full')
+    elif state and state.get('lastReviewed') and not names_a_finder(state):
+        no_baseline = (f'the last review, at {str(state["lastReviewed"])[:7]}, names no Preflight finder in `finders`, '
+                       'so this one reviews the whole change')
     if state and state.get('lastReviewed') and not no_baseline:
         last, last_base = state['lastReviewed'], state.get('base') or base
         known = git('cat-file', '-e', f'{last}^{{commit}}', check=False) is not None

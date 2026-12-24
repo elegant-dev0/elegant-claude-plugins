@@ -13,7 +13,9 @@ push would send, and the review was of that commit (a `working-tree` review that
 files does not count; untracked files alone are fine, since they are never pushed). Otherwise it is blocked (exit 2), and stderr tells the session why. To find an open PR it runs
 `gh pr list`. `gh pr create --head` is checked at the branch as origin has it now (`git ls-remote`; held when that
 cannot be read), and a head in another owner's fork is held. A push to a remote with several gated push URLs is
-checked against each. A review limited to named files does not count.
+checked against each. A review limited to named files does not count, nor does one whose `finders` names no finder
+(a "fix review" by one agent, or a read by the main thread). The gate reads what the session wrote: it cannot tell
+whether that finder ran.
 A command that runs `git commit` (or another command that moves the branch) before the push or PR in the same
 call is held when the gate would matter: the gate cannot see the commit it will send.
 
@@ -40,6 +42,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import profile as prof  # noqa: E402  (which repos are gated comes from the profiles)
+from finders import names_a_finder  # noqa: E402
 
 START = r'(?:^|[;&|(\n`]|\$\()\s*'
 ASSIGN = r'[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|\'[^\']*\'|[^\s;&|]*)\s+'
@@ -171,6 +174,9 @@ def last_reviewed(common, key):
     if state.get('scope') == 'working-tree' and state.get('modified'):  # it read edits the commit does not hold
         return None, (f'; its last review, at {str(state.get("lastReviewed"))[:7]}, read uncommitted edits to tracked files, '
                       'which do not count for a commit. Commit them and review again, or review with --commits-only')
+    if state.get('lastReviewed') and not names_a_finder(state):  # one agent or the main thread, not Preflight's finders
+        return None, (f'; its last review, at {str(state["lastReviewed"])[:7]}, names no Preflight finder in `finders`. '
+                      'Review again with the finders SKILL.md Step 3 lists, and record the ones that ran')
     return state.get('lastReviewed'), ''
 
 
@@ -394,7 +400,7 @@ def check_push(cmd, masked, m, cwd):
             continue
         block(f'{target.repo} {dst} has an open PR (#{pr.get("number")}), and Preflight has not reviewed {commit[:7]}, '
               f'the commit this push sends ({seen}). Run /elegant:preflight on this branch: push mode reviews only '
-              'what changed since its last review. Then run this command again. ' + PUSH_SKIP_HINT, what='pushing')
+              'what changed since the last review that counts. Then run this command again. ' + PUSH_SKIP_HINT, what='pushing')
 
 
 def main():

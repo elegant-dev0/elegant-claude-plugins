@@ -28,11 +28,11 @@ sys.path.insert(0, HERE)
 from threads import TAG, title_of  # noqa: E402
 import profile as prof  # noqa: E402
 import shared  # noqa: E402
+from finders import finder_names  # noqa: E402
 LEDGER = os.environ.get('PREFLIGHT_LEDGER') or os.path.expanduser('~/.claude/preflight/ledger.json')
 STATUS = {'addressed': 'fixed', 'fixed': 'fixed', 'dismissed': 'declined', 'declined': 'declined',
           'open': 'open', 'obsolete': 'obsolete'}
 NEAR = 10  # lines: another reviewer's thread this close to one of our sites counts as the same spot
-FINDERS = ('General', 'Hunks', 'Contracts', 'Security', 'Performance', 'Design', 'Standards', 'Claims')
 # Runs before scope.py printed skillVersion wrote the plugin's version instead. Plugin release -> skill VERSION.
 PLUGIN_VERSIONS = {'1.0.0': '9', '1.0.1': '9', '1.0.2': '9', '1.0.3': '9', '1.0.4': '10', '1.1.0': '10', '1.1.1': '11'}
 
@@ -40,20 +40,6 @@ PLUGIN_VERSIONS = {'1.0.0': '9', '1.0.1': '9', '1.0.2': '9', '1.0.3': '9', '1.0.
 def version_of(v):
     v = re.sub(r'^[a-z]+[\s-]*(?=\d)', '', str(v or '').strip())  # an older label carried the plugin's name
     return PLUGIN_VERSIONS.get(v, v) or None
-
-
-def finder_names(name):
-    """The finders a label names. Runs wrote "Claims+Standards", "Perf", "General A", "Contracts (app review)".
-    The scanner keeps its own row; any other label that names no finder ("push review 0e4a30ce", "self review") is "other"."""
-    if not name:
-        return [None]
-    out = []
-    for part in re.split(r'\s*(?:\+|,|/|\band\b)\s*', re.sub(r'\s*\(.*?\)', '', name)):
-        word = re.split(r'[\s-]', part.strip())[0].lower()
-        hit = next((f for f in FINDERS if len(word) >= 4 and f.lower().startswith(word)), None)
-        if hit and hit not in out:
-            out.append(hit)
-    return out or (['scanner'] if name.strip().lower() == 'scanner' else ['other'])
 
 
 def now():

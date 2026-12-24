@@ -89,7 +89,7 @@ def main():
     os.makedirs(os.path.join(common, 'preflight'), exist_ok=True)
     base = g(repo, 'merge-base', 'main', 'HEAD')
     with open(os.path.join(common, 'preflight', 'feat.json'), 'w') as f:
-        json.dump({'lastReviewed': first, 'base': base}, f)
+        json.dump({'lastReviewed': first, 'finders': ['General'], 'base': base}, f)
     write(repo, {'lib/a.ts': 'a\n'})
     commit(repo, 'restore a')
     inc = run(repo).get('increment') or {}
@@ -98,12 +98,12 @@ def main():
 
     # A review that read uncommitted edits to tracked files did not attest its commit: no baseline, full scope.
     with open(os.path.join(common, 'preflight', 'feat.json'), 'w') as f:
-        json.dump({'lastReviewed': first, 'base': base, 'scope': 'working-tree', 'modified': ['lib/a.ts']}, f)
+        json.dump({'lastReviewed': first, 'finders': ['General'], 'base': base, 'scope': 'working-tree', 'modified': ['lib/a.ts']}, f)
     s = run(repo)
     ok('a working-tree review with edits is no baseline', s.get('increment') is None and s.get('mode') == 'full'
        and 'uncommitted edits' in (s.get('noBaseline') or ''), {k: s.get(k) for k in ('mode', 'increment', 'noBaseline')})
     with open(os.path.join(common, 'preflight', 'feat.json'), 'w') as f:
-        json.dump({'lastReviewed': first, 'base': base, 'scope': 'working-tree', 'modified': []}, f)
+        json.dump({'lastReviewed': first, 'finders': ['General'], 'base': base, 'scope': 'working-tree', 'modified': []}, f)
     s = run(repo)
     ok('a working-tree review with only untracked files is still a baseline', s.get('increment') and s.get('noBaseline') is None)
 
@@ -112,10 +112,18 @@ def main():
     ok('named files are echoed in the output', s.get('named') == ['lib/b.ts'], s.get('named'))
     ok('no FILE arguments: named is empty', run(repo).get('named') == [])
     with open(os.path.join(common, 'preflight', 'feat.json'), 'w') as f:
-        json.dump({'lastReviewed': first, 'base': base, 'scope': 'committed', 'named': ['lib/b.ts']}, f)
+        json.dump({'lastReviewed': first, 'finders': ['General'], 'base': base, 'scope': 'committed', 'named': ['lib/b.ts']}, f)
     s = run(repo)
     ok('a named-files review is no baseline', s.get('increment') is None and 'named files' in (s.get('noBaseline') or ''),
        {k: s.get(k) for k in ('mode', 'increment', 'noBaseline')})
+
+    # A run that names no finder was not Preflight's review. The gate refuses it, so calling it "same as last" would leave no way out.
+    for found in (['Fix review'], ['general-purpose agent'], [], None):
+        with open(os.path.join(common, 'preflight', 'feat.json'), 'w') as f:
+            json.dump({'lastReviewed': first, 'finders': found, 'base': base, 'scope': 'committed'}, f)
+        s = run(repo)
+        ok(f'finders {found} is no baseline', s.get('increment') is None and s.get('mode') == 'full'
+           and 'names no Preflight finder' in (s.get('noBaseline') or ''), {k: s.get(k) for k in ('mode', 'increment', 'noBaseline')})
 
     shutil.rmtree(T, ignore_errors=True)
     print('all passed' if not fails else f'{len(fails)} failed')
